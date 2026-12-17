@@ -91,3 +91,205 @@ def test_marked_profiles_reads_dropins(tmp_path):
 
 def test_marked_profiles_without_unit_dir(tmp_path):
     assert rc_mode.marked_profiles(str(tmp_path / "missing")) == []
+
+
+# --- systemctl -----------------------------------------------------------------
+
+class FakeRun:
+    """Records each command; answers from `outputs`, keyed by the first words
+    that match (e.g. "systemctl --user show")."""
+
+    def __init__(self, outputs=None):
+        self.calls = []
+        self.outputs = outputs or {}
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        line = " ".join(argv)
+        stdout = ""
+        for prefix, out in self.outputs.items():
+            if line.startswith(prefix):
+                stdout = out
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    def ran(self, *words):
+        return [c for c in self.calls if c[:len(words)] == list(words)]
+
+
+NEW = {"systemctl --version": "systemd 255 (255.4)\n+PAM\n"}
+
+
+def enable(unit_dir, run, profile="work"):
+    rc_mode.enable(unit_dir, profile, "/home/u", "/opt/claude", "/usr/bin/python3",
+                   run=run)
+
+
+def test_enable_writes_files_and_starts(tmp_path):
+    run = FakeRun(NEW)
+    enable(str(tmp_path), run)
+
+    assert os.path.exists(tmp_path / rc_mode.TEMPLATE_NAME)
+    assert os.path.exists(rc_mode.dropin_path(str(tmp_path), "work"))
+    assert run.ran("systemctl", "--user", "daemon-reload")
+    assert run.ran("systemctl", "--user", "enable", "--now", "tui-claude-rc@work.service")
+
+
+def test_enable_on_old_systemd_writes_fixed_delay(tmp_path):
+    run = FakeRun({"systemctl --version": "systemd 249 (249.11)\n"})
+    enable(str(tmp_path), run)
+
+    with open(rc_mode.dropin_path(str(tmp_path), "work"), encoding="utf-8") as handle:
+        assert "RestartSec=10min" in handle.read()
+
+
+def test_enable_twice_is_idempotent(tmp_path):
+    run = FakeRun(NEW)
+    enable(str(tmp_path), run)
+    enable(str(tmp_path), run)
+
+    assert rc_mode.marked_profiles(str(tmp_path)) == ["work"]
+
+
+def test_disable_unmarks_and_stops(tmp_path):
+    run = FakeRun(NEW)
+    enable(str(tmp_path), run)
+
+    rc_mode.disable(str(tmp_path), "work", run=run)
+
+    assert rc_mode.marked_profiles(str(tmp_path)) == []
+    assert run.ran("systemctl", "--user", "disable", "--now", "tui-claude-rc@work.service")
+    assert os.path.exists(tmp_path / rc_mode.TEMPLATE_NAME), "the template stays"
+
+
+def test_disable_when_not_enabled_is_quiet(tmp_path):
+    rc_mode.disable(str(tmp_path), "work", run=FakeRun())
+
+    assert rc_mode.marked_profiles(str(tmp_path)) == []
+
+
+def show(active, sub):
+    return {"systemctl --user show": f"ActiveState={active}\nSubState={sub}\n"}
+
+
+def test_status_running(tmp_path):
+    status = rc_mode.status(str(tmp_path), "work", run=FakeRun(show("active", "running")))
+
+    assert status["state"] == "running"
+
+
+def test_status_waiting(tmp_path):
+    status = rc_mode.status(str(tmp_path), "work",
+                            run=FakeRun(show("activating", "auto-restart")))
+
+    assert status["state"] == "waiting"
+
+
+def test_status_stopped(tmp_path):
+    status = rc_mode.status(str(tmp_path), "work", run=FakeRun(show("inactive", "dead")))
+
+    assert status["state"] == "stopped"
+
+
+def test_status_failing_shows_last_error(tmp_path):
+    profiles = str(tmp_path)
+    for _ in range(3):
+        rc_mode.record_start(profiles, "work", now=lambda: 1000.0)
+        rc_mode.record_exit(profiles, "work", "exit-code", now=lambda: 1001.0)
+    outputs = show("activating", "auto-restart")
+    outputs["journalctl"] = "starting\nError: You must be logged in to use Remote Control.\n\n"
+
+    status = rc_mode.status(profiles, "work", run=FakeRun(outputs))
+
+    assert status["state"] == "failing"
+    assert status["failures"] == 3
+    assert status["last_error"] == "Error: You must be logged in to use Remote Control."
+
+
+def test_running_again_is_not_failing(tmp_path):
+    profiles = str(tmp_path)
+    for _ in range(3):
+        rc_mode.record_exit(profiles, "work", "exit-code")
+
+    status = rc_mode.status(profiles, "work", run=FakeRun(show("active", "running")))
+
+    assert status["state"] == "running"
+
+
+# --- failures in a row -----------------------------------------------------------
+
+def test_three_failures_notify_once(tmp_path):
+    profiles = str(tmp_path)
+    results = []
+    for _ in range(4):
+        rc_mode.record_start(profiles, "work", now=lambda: 1000.0)
+        results.append(rc_mode.record_exit(profiles, "work", "exit-code", now=lambda: 1005.0))
+
+    assert results == [False, False, True, False]
+
+
+def test_success_resets_failures(tmp_path):
+    profiles = str(tmp_path)
+    rc_mode.record_exit(profiles, "work", "exit-code")
+    rc_mode.record_exit(profiles, "work", "success")
+
+    assert rc_mode.failures(profiles, "work") == 0
+
+
+def test_long_run_resets_failures(tmp_path):
+    profiles = str(tmp_path)
+    rc_mode.record_exit(profiles, "work", "exit-code")
+    rc_mode.record_exit(profiles, "work", "exit-code")
+    rc_mode.record_start(profiles, "work", now=lambda: 1000.0)
+
+    assert rc_mode.record_exit(profiles, "work", "exit-code", now=lambda: 1601.0) is False
+    assert rc_mode.failures(profiles, "work") == 1, "a fresh sequence starts"
+
+
+def test_failure_state_lives_outside_the_profile_list(tmp_path):
+    rc_mode.record_exit(str(tmp_path), "work", "exit-code")
+
+    assert os.listdir(tmp_path) == ["_rc"]
+
+
+# --- checks ----------------------------------------------------------------------
+
+def test_refusal_off_linux():
+    assert "systemd" in rc_mode.refusal(platform="darwin", which=lambda _: "/bin/x")
+
+
+def test_refusal_without_systemctl():
+    assert "systemd" in rc_mode.refusal(platform="linux", which=lambda _: None)
+
+
+def test_no_refusal_on_linux_with_systemctl():
+    assert rc_mode.refusal(platform="linux", which=lambda _: "/usr/bin/systemctl") is None
+
+
+def test_is_trusted(tmp_path):
+    with open(tmp_path / "claude.json", "w", encoding="utf-8") as handle:
+        json.dump({"projects": {"/home/u": {"hasTrustDialogAccepted": True},
+                                "/tmp": {"hasTrustDialogAccepted": False}}}, handle)
+
+    assert rc_mode.is_trusted(str(tmp_path), "/home/u") is True
+    assert rc_mode.is_trusted(str(tmp_path), "/tmp") is False
+    assert rc_mode.is_trusted(str(tmp_path), "/elsewhere") is False
+
+
+def test_is_trusted_without_claude_json(tmp_path):
+    assert rc_mode.is_trusted(str(tmp_path), "/home/u") is False
+
+
+def test_linger(monkeypatch):
+    monkeypatch.setenv("USER", "someone")
+    run = FakeRun({"loginctl show-user someone": "Linger=yes\n"})
+
+    assert rc_mode.linger_enabled(run=run) is True
+    assert rc_mode.linger_enabled(run=FakeRun({"loginctl": "Linger=no\n"})) is False
+
+
+def test_logs_uses_the_escaped_unit():
+    run = FakeRun({"journalctl": "line\n"})
+
+    assert rc_mode.logs("client-x", lines=5, run=run) == "line\n"
+    assert run.calls[0][:4] == ["journalctl", "--user", "-u", "tui-claude-rc@client\\x2dx.service"]
+    assert "5" in run.calls[0]

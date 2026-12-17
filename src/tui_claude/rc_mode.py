@@ -15,9 +15,14 @@ an injectable `run`, so the whole module is testable without systemd:
                    row, so a lost login notifies once instead of every retry
 """
 
+import contextlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
+import time
 
 TEMPLATE_NAME = "tui-claude-rc@.service"
 DROPIN_NAME = "tui-claude.conf"
@@ -127,3 +132,166 @@ def marked_profiles(unit_dir):
         if match:
             found.append(_unquote(match.group(1)))
     return sorted(found)
+
+
+# --- checks ----------------------------------------------------------------------
+
+REFUSAL = "Remote Control services need systemd (Linux) for now."
+
+
+def refusal(platform=sys.platform, which=shutil.which, systemctl="systemctl"):
+    """Why services cannot be managed here, or None."""
+    if not platform.startswith("linux") or which(systemctl) is None:
+        return REFUSAL
+    return None
+
+
+def is_trusted(profile_dir, workdir):
+    """Whether Claude Code was told, in this profile, to trust `workdir`.
+
+    A service has no terminal to answer the trust prompt, so an untrusted
+    folder would fail on every start.
+    """
+    try:
+        with open(os.path.join(profile_dir, "claude.json"), encoding="utf-8") as handle:
+            projects = json.load(handle).get("projects") or {}
+    except (OSError, ValueError, AttributeError):
+        return False
+    return bool((projects.get(workdir) or {}).get("hasTrustDialogAccepted"))
+
+
+def _out(run, argv):
+    result = run(argv, capture_output=True, text=True, check=False)
+    return result.stdout or ""
+
+
+def systemd_version(run=subprocess.run, systemctl="systemctl"):
+    match = re.match(r"systemd (\d+)", _out(run, [systemctl, "--version"]))
+    return int(match.group(1)) if match else 0
+
+
+def linger_enabled(run=subprocess.run):
+    """Whether the user's services start at boot rather than at login."""
+    user = os.environ.get("USER") or ""
+    return "Linger=yes" in _out(run, ["loginctl", "show-user", user, "-p", "Linger"])
+
+
+# --- systemctl -------------------------------------------------------------------
+
+def _write_if_changed(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            if handle.read() == text:
+                return
+    except OSError:
+        pass
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def enable(unit_dir, profile, workdir, claude_bin, python,
+           run=subprocess.run, systemctl="systemctl"):
+    """Write the unit files and start the service now and at every login."""
+    old = systemd_version(run, systemctl) < 254
+    _write_if_changed(os.path.join(unit_dir, TEMPLATE_NAME), template_text())
+    _write_if_changed(dropin_path(unit_dir, profile),
+                      dropin_text(profile, workdir, claude_bin, python, old_systemd=old))
+    run([systemctl, "--user", "daemon-reload"], check=False)
+    run([systemctl, "--user", "enable", "--now", unit_name(profile)], check=False)
+
+
+def disable(unit_dir, profile, run=subprocess.run, systemctl="systemctl"):
+    """Stop the service and forget it. The shared template stays."""
+    run([systemctl, "--user", "disable", "--now", unit_name(profile)],
+        check=False, capture_output=True)
+    path = dropin_path(unit_dir, profile)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+    with contextlib.suppress(OSError):
+        os.rmdir(os.path.dirname(path))
+    run([systemctl, "--user", "daemon-reload"], check=False)
+
+
+def logs(profile, lines=50, run=subprocess.run):
+    return _out(run, ["journalctl", "--user", "-u", unit_name(profile),
+                      "-n", str(lines), "-o", "cat", "--no-pager"])
+
+
+def status(profiles_dir, profile, run=subprocess.run, systemctl="systemctl"):
+    """{"state": running|waiting|failing|stopped, "failures": n, "last_error": str}.
+
+    "running" means the process is up; Remote Control may still be
+    reconnecting inside it. "failing" is three failed starts in a row.
+    """
+    props = dict(line.split("=", 1) for line in _out(
+        run, [systemctl, "--user", "show", unit_name(profile),
+              "-p", "ActiveState", "-p", "SubState"]).splitlines() if "=" in line)
+    active, sub = props.get("ActiveState", ""), props.get("SubState", "")
+    count = failures(profiles_dir, profile)
+    last_error = ""
+    if active == "active" and sub == "running":
+        state = "running"
+    elif count >= FAILING_AFTER:
+        state = "failing"
+        lines = [l for l in logs(profile, 20, run).splitlines() if l.strip()]
+        last_error = lines[-1] if lines else ""
+    elif active == "activating" or sub == "auto-restart":
+        state = "waiting"
+    else:
+        state = "stopped"
+    return {"state": state, "failures": count, "last_error": last_error}
+
+
+# --- failures in a row -------------------------------------------------------------
+
+STATE_DIR_NAME = "_rc"   # "_" keeps it out of the profile list
+FAILING_AFTER = 3
+HEALTHY_AFTER = 600      # seconds up that end a sequence of failures
+
+
+def _state_path(profiles_dir, profile):
+    return os.path.join(profiles_dir, STATE_DIR_NAME, f"{profile}.json")
+
+
+def _load(profiles_dir, profile):
+    try:
+        with open(_state_path(profiles_dir, profile), encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(profiles_dir, profile, data):
+    path = _state_path(profiles_dir, profile)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+
+
+def failures(profiles_dir, profile):
+    return int(_load(profiles_dir, profile).get("failures", 0))
+
+
+def record_start(profiles_dir, profile, now=time.time):
+    data = _load(profiles_dir, profile)
+    data["started"] = now()
+    _save(profiles_dir, profile, data)
+
+
+def record_exit(profiles_dir, profile, result, now=time.time):
+    """Count a stop. True when this one should notify: the third failure in a
+    row, once per sequence."""
+    data = _load(profiles_dir, profile)
+    started = data.get("started")
+    healthy = started is not None and now() - started >= HEALTHY_AFTER
+    if result == "success" or healthy:
+        data.update(failures=0, notified=False)
+    if result != "success":
+        data["failures"] = int(data.get("failures", 0)) + 1
+    data.pop("started", None)
+    notify = data.get("failures", 0) >= FAILING_AFTER and not data.get("notified")
+    if notify:
+        data["notified"] = True
+    _save(profiles_dir, profile, data)
+    return notify
