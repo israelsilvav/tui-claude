@@ -13,7 +13,7 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.styles import Style
 
-from . import proxy, sharing, tmp_mode
+from . import proxy, rc_mode, sharing, tmp_mode
 from .links import IS_WINDOWS, is_link, link_dir, read_link, remove_link
 
 TEST_DIR = os.environ.get("TUI_CLAUDE_TEST_DIR")
@@ -21,10 +21,16 @@ if TEST_DIR:
     PROFILES_DIR = os.path.join(TEST_DIR, "claude-profiles")
     CLAUDE_DIR = os.path.join(TEST_DIR, "claude")
     CLAUDE_JSON = os.path.join(TEST_DIR, "claude.json")
+    UNIT_DIR = os.path.join(TEST_DIR, "systemd-user")
 else:
     PROFILES_DIR = os.path.expanduser("~/.claude-profiles")
     CLAUDE_DIR = os.path.expanduser("~/.claude")
     CLAUDE_JSON = os.path.expanduser("~/.claude.json")
+    UNIT_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                            "systemd", "user")
+
+# Overridable so a sandbox can stand in a fake systemctl.
+SYSTEMCTL = os.environ.get("TUI_CLAUDE_SYSTEMCTL") or "systemctl"
 
 # On Windows ~/.claude.json stays a real file and is copied in and out of the
 # profile on every switch. A file link there would not survive: Claude Code
@@ -249,13 +255,25 @@ def refresh_profiles():
         state["selected_index"] = len(state["profiles"]) - 1
 
 def refuse_pinned(name):
-    """A profile open in a pinned terminal must not move under it: its
-    CLAUDE_CONFIG_DIR would point at a path that no longer exists."""
-    count = tmp_mode.live_pins(PROFILES_DIR).get(name, 0)
-    if not count:
+    """A profile in use by a pinned terminal, the proxy or a Remote Control
+    service must not move under it: its CLAUDE_CONFIG_DIR would point at a
+    path that no longer exists. A profile marked to stay connected is refused
+    too, even between restarts, when nothing holds a pin."""
+    kinds = tmp_mode.live_pin_kinds(PROFILES_DIR).get(name, {})
+    marked = name in rc_mode.marked_profiles(UNIT_DIR)
+    if not kinds and not marked:
         return False
-    state["message"] = (f"Profile '{name}' is in use by {count} terminal(s) (tmp). "
-                        "Type 'exit' in them first.")
+    users, hints = [], []
+    if kinds.get("tmp"):
+        users.append(f"{kinds['tmp']} terminal(s) (tmp)")
+        hints.append("Type 'exit' in them first.")
+    if kinds.get("proxy"):
+        users.append("the proxy")
+        hints.append("Run 'tui-claude proxy stop' first.")
+    if kinds.get("rc") or marked:
+        users.append("Remote Control")
+        hints.append("Press [O] to turn it off first.")
+    state["message"] = f"Profile '{name}' is in use by {' and '.join(users)}. {' '.join(hints)}"
     state["message_style"] = "error"
     return True
 
@@ -1009,6 +1027,47 @@ def run_tmp(name=None):
     return 0
 
 
+# Remote Control services: what systemd runs for a profile kept connected
+
+def rc_run(name, execve=os.execve):
+    """`_rc-run`, the service's ExecStart: prepare `name` like tmp mode, pin
+    it to this process, then exec Remote Control (exec keeps the pid)."""
+    refresh_profiles()
+    if name not in state["profiles"]:
+        print(f"Profile '{name}' does not exist.", file=sys.stderr)
+        return 1
+    prepare_tmp(name)
+    tmp_mode.register_pin(PROFILES_DIR, name, kind="rc")
+    rc_mode.record_start(PROFILES_DIR, name)
+    claude = os.environ.get(rc_mode.CLAUDE_ENV) or shutil.which("claude") or "claude"
+    env = tmp_mode.config_env(os.path.join(PROFILES_DIR, name), name)
+    env.pop(rc_mode.CLAUDE_ENV, None)
+    sys.stdout.flush()
+    tmp_mode.restore_signals()
+    execve(claude, [claude, "remote-control", "--name", name], env)
+    return 0
+
+
+def rc_exit(name, result=None, run=subprocess.run, which=shutil.which):
+    """`_rc-exit`, the service's ExecStopPost: hand the profile's config back
+    to the pool, drop the dead pin, and say so when it keeps failing."""
+    result = os.environ.get("SERVICE_RESULT", "") if result is None else result
+    try:
+        if (os.path.isdir(os.path.join(PROFILES_DIR, name))
+                and sharing.is_shared(PROFILES_DIR, name)):
+            sharing.split_claude_json(PROFILES_DIR, name)
+    except Exception as exc:
+        print(f"tui-claude: could not return '{name}' settings to the pool: {exc}",
+              file=sys.stderr)
+    tmp_mode.clean_dead_pins(PROFILES_DIR)
+    if rc_mode.record_exit(PROFILES_DIR, name, result) and which("notify-send"):
+        run(["notify-send", "--app-name=tui-claude",
+             f"Remote Control for '{name}' keeps failing",
+             "It will retry on its own. See why with: tui-claude rc status"],
+            check=False)
+    return 0
+
+
 def tmp_exit(name, pid):
     """`_tmp-exit`: run by a pinned terminal's sh after its shell exits."""
     try:
@@ -1349,6 +1408,10 @@ def main(argv=None):
         return run_tmp(args[1] if len(args) == 2 else None)
     if args[0] == "_tmp-exit" and len(args) == 3:
         return tmp_exit(args[1], args[2])
+    if args[0] == "_rc-run" and len(args) == 2:
+        return rc_run(args[1])
+    if args[0] == "_rc-exit" and len(args) == 2:
+        return rc_exit(args[1])
     if args[0] == "proxy":
         return run_proxy(args[1:])
     if args[0] == "_proxy-server" and len(args) == 4:
