@@ -1498,8 +1498,12 @@ def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, 
     if not claude:
         fail("Could not find 'claude' in PATH.")
         return False
-    rc_mode.enable(UNIT_DIR, name, folder, os.path.realpath(claude), sys.executable,
-                   run=run, systemctl=SYSTEMCTL)
+    try:
+        rc_mode.enable(UNIT_DIR, name, folder, os.path.realpath(claude), sys.executable,
+                       run=run, systemctl=SYSTEMCTL, path=os.environ.get("PATH"))
+    except rc_mode.ServiceError as exc:
+        fail(f"Could not start Remote Control for '{name}': {exc}")
+        return False
     say(f"Remote Control for '{name}' is on (folder: {_home_short(folder)}).")
     if not rc_mode.linger_enabled(run=run):
         say("It starts when you log in. To start it at boot too, run: "

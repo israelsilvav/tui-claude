@@ -293,3 +293,59 @@ def test_logs_uses_the_escaped_unit():
     assert rc_mode.logs("client-x", lines=5, run=run) == "line\n"
     assert run.calls[0][:4] == ["journalctl", "--user", "-u", "tui-claude-rc@client\\x2dx.service"]
     assert "5" in run.calls[0]
+
+
+# --- fixes from the branch review ------------------------------------------------------
+
+def test_last_error_skips_systemd_manager_lines(tmp_path):
+    profiles = str(tmp_path)
+    for _ in range(3):
+        rc_mode.record_exit(profiles, "work", "exit-code")
+    outputs = show("activating", "auto-restart")
+    outputs["journalctl"] = (
+        "Error: You must be logged in to use Remote Control.\n"
+        "tui-claude-rc@work.service: Main process exited, code=exited, status=1/FAILURE\n"
+        "tui-claude-rc@work.service: Failed with result 'exit-code'.\n"
+        "tui-claude-rc@work.service: Scheduled restart job, restart counter is at 4.\n"
+        "Stopped tui-claude-rc@work.service - Claude Code Remote Control.\n"
+        "Started tui-claude-rc@work.service - Claude Code Remote Control.\n")
+
+    status = rc_mode.status(profiles, "work", run=FakeRun(outputs))
+
+    assert status["last_error"] == "Error: You must be logged in to use Remote Control."
+
+
+def test_changing_the_folder_restarts_a_running_service(tmp_path):
+    run = FakeRun(NEW)
+    enable(str(tmp_path), run)
+    rc_mode.enable(str(tmp_path), "work", "/elsewhere", "/opt/claude", "/usr/bin/python3",
+                   run=run)
+
+    assert run.ran("systemctl", "--user", "restart", "tui-claude-rc@work.service")
+
+
+def test_enabling_unchanged_does_not_restart(tmp_path):
+    run = FakeRun(NEW)
+    enable(str(tmp_path), run)
+    enable(str(tmp_path), run)
+
+    assert run.ran("systemctl", "--user", "restart") == []
+
+
+def test_dropin_carries_the_users_path():
+    text = rc_mode.dropin_text("work", "/w", "/c", "/p", path="/home/u/.local/bin:/usr/bin")
+
+    assert 'Environment="PATH=/home/u/.local/bin:/usr/bin"' in text
+
+
+def test_enable_reports_a_failed_systemctl(tmp_path):
+    class Failing(FakeRun):
+        def __call__(self, argv, **kwargs):
+            result = super().__call__(argv, **kwargs)
+            if "enable" in argv:
+                result.returncode = 1
+                result.stderr = "Failed to enable unit: Access denied"
+            return result
+
+    with pytest.raises(rc_mode.ServiceError, match="Access denied"):
+        enable(str(tmp_path), Failing(NEW))

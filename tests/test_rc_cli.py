@@ -437,3 +437,33 @@ def test_toggle_flow_refused_without_systemd(tui, monkeypatch):
 
     assert tui.rc_toggle_flow("work", ask=lambda _: "", say=lambda *a: None) is False
     assert "systemd" in tui.state["message"]
+
+
+def test_rc_on_says_so_when_systemctl_fails(tui, tmp_path, capsys):
+    tui.add_profile("work")
+    trust(tui, "work", str(tmp_path))
+
+    class Failing(FakeRun):
+        def __call__(self, argv, **kwargs):
+            result = super().__call__(argv, **kwargs)
+            if "enable" in argv:
+                result.returncode = 1
+                result.stderr = "Failed to connect to bus"
+            return result
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path), run=Failing(SYSTEMD)) == 1
+    out = capsys.readouterr()
+    assert "is on" not in out.out
+    assert "Failed to connect to bus" in out.err
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == [], "not marked when it did not start"
+
+
+def test_rc_on_records_the_current_path(tui, tmp_path, monkeypatch):
+    tui.add_profile("work")
+    trust(tui, "work", str(tmp_path))
+    monkeypatch.setenv("PATH", "/opt/tools/bin:/usr/bin")
+
+    rc(tui, "on", "work", "--dir", str(tmp_path))
+
+    with open(rc_mode.dropin_path(tui.UNIT_DIR, "work"), encoding="utf-8") as handle:
+        assert 'Environment="PATH=/opt/tools/bin:/usr/bin"' in handle.read()

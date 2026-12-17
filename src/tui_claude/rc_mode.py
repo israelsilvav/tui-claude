@@ -86,8 +86,12 @@ def dropin_path(unit_dir, profile):
     return os.path.join(unit_dir, f"{unit_name(profile)}.d", DROPIN_NAME)
 
 
-def dropin_text(profile, workdir, claude_bin, python, old_systemd=False):
-    """The per-profile part: where to run, which claude, and the commands."""
+def dropin_text(profile, workdir, claude_bin, python, old_systemd=False, path=None):
+    """The per-profile part: where to run, which claude, and the commands.
+
+    `path` is the PATH sessions get. Without it they would get systemd's
+    minimal one, and tools installed under the user's home would be missing.
+    """
     helper = f"{_exec_path(python)} -P -m tui_claude.main"
     lines = [
         "# Written by tui-claude. Remove with: tui-claude rc off PROFILE",
@@ -95,6 +99,8 @@ def dropin_text(profile, workdir, claude_bin, python, old_systemd=False):
         f"WorkingDirectory={workdir}",
         f"Environment={_quote(f'{CLAUDE_ENV}={claude_bin}')}",
     ]
+    if path:
+        lines.append(f"Environment={_quote(f'PATH={path}')}")
     sandbox = os.environ.get("TUI_CLAUDE_TEST_DIR")
     if sandbox:
         lines.append(f"Environment={_quote(f'TUI_CLAUDE_TEST_DIR={sandbox}')}")
@@ -188,27 +194,48 @@ def linger_enabled(run=subprocess.run):
 
 # --- systemctl -------------------------------------------------------------------
 
+class ServiceError(Exception):
+    """systemctl refused; the message is what it said."""
+
+
 def _write_if_changed(path, text):
+    """Write `text` unless it is already there. Returns "new", "changed" or None."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
         with open(path, encoding="utf-8") as handle:
             if handle.read() == text:
-                return
+                return None
+        outcome = "changed"
     except OSError:
-        pass
+        outcome = "new"
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(text)
+    return outcome
 
 
 def enable(unit_dir, profile, workdir, claude_bin, python,
-           run=subprocess.run, systemctl="systemctl"):
-    """Write the unit files and start the service now and at every login."""
+           run=subprocess.run, systemctl="systemctl", path=None):
+    """Write the unit files and start the service now and at every login.
+
+    A service already running with other settings (a new folder, say) is
+    restarted: `enable --now` leaves a running unit alone.
+    """
     old = systemd_version(run, systemctl) < 254
     _write_if_changed(os.path.join(unit_dir, TEMPLATE_NAME), template_text())
-    _write_if_changed(dropin_path(unit_dir, profile),
-                      dropin_text(profile, workdir, claude_bin, python, old_systemd=old))
+    dropin = _write_if_changed(
+        dropin_path(unit_dir, profile),
+        dropin_text(profile, workdir, claude_bin, python, old_systemd=old, path=path))
     run([systemctl, "--user", "daemon-reload"], check=False)
-    run([systemctl, "--user", "enable", "--now", unit_name(profile)], check=False)
+    result = run([systemctl, "--user", "enable", "--now", unit_name(profile)],
+                 check=False, capture_output=True, text=True)
+    if result.returncode != 0:
+        if dropin == "new":
+            # Not started, so not marked either: undo what this call added.
+            disable(unit_dir, profile, run=run, systemctl=systemctl)
+        raise ServiceError((result.stderr or "").strip()
+                           or f"systemctl exited with {result.returncode}")
+    if dropin == "changed":
+        run([systemctl, "--user", "restart", unit_name(profile)], check=False)
 
 
 def disable(unit_dir, profile, run=subprocess.run, systemctl="systemctl"):
@@ -228,6 +255,10 @@ def logs(profile, lines=50, run=subprocess.run):
                       "-n", str(lines), "-o", "cat", "--no-pager"])
 
 
+# What systemd itself writes about the unit, as opposed to what claude printed.
+_MANAGER_LINE = re.compile(r"(tui-claude-rc@\S*\.service: |(Started|Stopped|Starting|Stopping) )")
+
+
 def status(profiles_dir, profile, run=subprocess.run, systemctl="systemctl"):
     """{"state": running|waiting|failing|stopped, "failures": n, "last_error": str}.
 
@@ -244,7 +275,8 @@ def status(profiles_dir, profile, run=subprocess.run, systemctl="systemctl"):
         state = "running"
     elif count >= FAILING_AFTER:
         state = "failing"
-        lines = [l for l in logs(profile, 20, run).splitlines() if l.strip()]
+        lines = [l for l in logs(profile, 20, run).splitlines()
+                 if l.strip() and not _MANAGER_LINE.match(l)]
         last_error = lines[-1] if lines else ""
     elif active == "activating" or sub == "auto-restart":
         state = "waiting"
