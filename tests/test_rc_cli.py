@@ -182,3 +182,155 @@ def test_refusal_for_a_terminal_is_unchanged(tui):
     assert tui.refuse_pinned("work") is True
     assert "is in use by 1 terminal(s) (tmp)" in tui.state["message"]
     assert "Type 'exit'" in tui.state["message"]
+
+
+# --- tui-claude rc ---------------------------------------------------------------------
+
+SYSTEMD = {"systemctl --version": "systemd 255 (255.4)\n", "loginctl": "Linger=yes\n"}
+
+
+def found(name):
+    return f"/usr/bin/{name}"
+
+
+def trust(tui, name, folder):
+    path = os.path.join(tui.PROFILES_DIR, name, "claude.json")
+    data = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    data.setdefault("projects", {})[folder] = {"hasTrustDialogAccepted": True}
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+
+
+def rc(tui, *args, run=None, which=found):
+    return tui.run_rc(list(args), run=run or FakeRun(SYSTEMD), which=which)
+
+
+def test_rc_on_with_dir(tui, tmp_path, capsys):
+    tui.add_profile("work")
+    folder = str(tmp_path / "code")
+    os.mkdir(folder)
+    trust(tui, "work", folder)
+    run = FakeRun(SYSTEMD)
+
+    assert rc(tui, "on", "work", "--dir", folder, run=run) == 0
+
+    assert run.ran("systemctl", "--user", "enable", "--now", "tui-claude-rc@work.service")
+    with open(rc_mode.dropin_path(tui.UNIT_DIR, "work"), encoding="utf-8") as handle:
+        text = handle.read()
+    assert f"WorkingDirectory={folder}" in text
+    assert "TUI_CLAUDE_RC_CLAUDE=/usr/bin/claude" in text
+    out = capsys.readouterr().out
+    assert "Remote Control for 'work' is on" in out
+    assert "enable-linger" not in out
+
+
+def test_rc_on_warns_without_linger(tui, tmp_path, capsys):
+    tui.add_profile("work")
+    trust(tui, "work", str(tmp_path))
+
+    rc(tui, "on", "work", "--dir", str(tmp_path),
+       run=FakeRun({"systemctl --version": "systemd 255\n", "loginctl": "Linger=no\n"}))
+
+    assert "loginctl enable-linger" in capsys.readouterr().out
+
+
+def test_rc_on_refuses_untrusted_dir(tui, tmp_path, capsys):
+    tui.add_profile("work")
+    run = FakeRun(SYSTEMD)
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path), run=run) == 1
+
+    err = capsys.readouterr().err
+    assert "trust" in err and str(tmp_path) in err and "claude" in err
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == []
+    assert run.ran("systemctl", "--user", "enable") == []
+
+
+def test_rc_on_refuses_missing_dir(tui, tmp_path, capsys):
+    tui.add_profile("work")
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path / "nope")) == 1
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_rc_on_unknown_profile(tui, capsys):
+    assert rc(tui, "on", "ghost", "--dir", "/") == 1
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_rc_on_without_claude_in_path(tui, tmp_path, capsys):
+    tui.add_profile("work")
+    trust(tui, "work", str(tmp_path))
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path),
+              which=lambda n: None if n == "claude" else found(n)) == 1
+    assert "claude" in capsys.readouterr().err
+
+
+def test_rc_refused_without_systemd(tui, capsys):
+    assert rc(tui, "status", which=lambda _: None) == 1
+    assert "systemd" in capsys.readouterr().err
+
+
+def test_rc_off(tui, capsys):
+    tui.add_profile("work")
+    mark(tui, "work")
+    run = FakeRun(SYSTEMD)
+
+    assert rc(tui, "off", "work", run=run) == 0
+
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == []
+    assert run.ran("systemctl", "--user", "disable", "--now", "tui-claude-rc@work.service")
+    assert "is off" in capsys.readouterr().out
+
+
+def test_rc_off_when_not_on(tui, capsys):
+    tui.add_profile("work")
+
+    assert rc(tui, "off", "work") == 0
+    assert "is not on" in capsys.readouterr().out
+
+
+def test_rc_status_lists_marked_profiles(tui, capsys):
+    tui.add_profile("work")
+    tui.add_profile("personal")
+    mark(tui, "work")
+    outputs = dict(SYSTEMD)
+    outputs["systemctl --user show"] = "ActiveState=active\nSubState=running\n"
+
+    assert rc(tui, "status", run=FakeRun(outputs)) == 0
+
+    out = capsys.readouterr().out
+    assert "work" in out and "running" in out and "/w" in out
+    assert "personal" not in out
+
+
+def test_rc_status_with_nothing_on(tui, capsys):
+    assert rc(tui, "status") == 0
+    assert "tui-claude rc on" in capsys.readouterr().out
+
+
+def test_rc_logs_calls_journalctl_with_escaped_unit(tui, capsys):
+    tui.add_profile("client-x")
+    mark(tui, "client-x")
+    run = FakeRun({"journalctl": "hello\n"})
+
+    assert rc(tui, "logs", "client-x", "--lines", "7", run=run) == 0
+
+    call = run.ran("journalctl")[0]
+    assert "tui-claude-rc@client\\x2dx.service" in call and "7" in call
+    assert capsys.readouterr().out == "hello\n"
+
+
+def test_rc_help(tui, capsys):
+    assert rc(tui, "--help") == 0
+    out = capsys.readouterr().out
+    for word in ("on", "off", "status", "logs", "--dir"):
+        assert word in out
+
+
+def test_usage_mentions_rc(tui):
+    assert "tui-claude rc" in tui.USAGE

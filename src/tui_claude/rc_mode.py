@@ -116,6 +116,16 @@ def _unquote(text):
     return re.sub(r"\\(.)", r"\1", text).replace("%%", "%")
 
 
+def dropin_workdir(unit_dir, profile):
+    """The folder a marked profile's Remote Control runs in, or ""."""
+    try:
+        with open(dropin_path(unit_dir, profile), encoding="utf-8") as handle:
+            match = re.search(r"^WorkingDirectory=(.*)$", handle.read(), re.M)
+    except OSError:
+        return ""
+    return match.group(1) if match else ""
+
+
 def marked_profiles(unit_dir):
     """Profiles with a drop-in, read back from its ExecStart line."""
     if not os.path.isdir(unit_dir):
