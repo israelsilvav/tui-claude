@@ -103,16 +103,18 @@ def _start_time(pid):
     return stat.rsplit(")", 1)[1].split()[19]
 
 
-def register_pin(profiles_dir, profile, pid=None):
-    """Record that terminal `pid` (default: this process) is pinned to `profile`.
+def register_pin(profiles_dir, profile, pid=None, kind="tmp"):
+    """Record that process `pid` (default: this process) is pinned to `profile`.
 
-    Written just before exec, which keeps both the pid and its start time.
+    `kind` says what holds the pin: "tmp" (a terminal), "proxy" or "rc" (a
+    Remote Control service). Written just before exec, which keeps both the
+    pid and its start time.
     """
     pid = os.getpid() if pid is None else pid
     os.makedirs(pins_dir(profiles_dir), exist_ok=True)
     path = os.path.join(pins_dir(profiles_dir), str(pid))
     with open(path, "w", encoding="utf-8") as handle:
-        handle.write(f"{profile}\n{_start_time(pid) or ''}\n")
+        handle.write(f"{profile}\n{_start_time(pid) or ''}\n{kind}\n")
 
 
 def remove_pin(profiles_dir, pid):
@@ -131,7 +133,10 @@ def _alive(pid, start):
 
 
 def _scan(profiles_dir):
-    """(path, profile, alive) for each well-formed pin file."""
+    """(path, profile, alive, kind) for each well-formed pin file.
+
+    Pins written before kinds existed have two lines and count as "tmp".
+    """
     directory = pins_dir(profiles_dir)
     # Never on Windows: tmp mode does not run there, and os.kill(pid, 0) would
     # terminate the process instead of probing it.
@@ -150,22 +155,33 @@ def _scan(profiles_dir):
             continue
         profile = lines[0] if lines else ""
         start = lines[1] if len(lines) > 1 else ""
-        found.append((path, profile, bool(profile) and _alive(pid, start)))
+        kind = (lines[2] if len(lines) > 2 else "") or "tmp"
+        found.append((path, profile, bool(profile) and _alive(pid, start), kind))
     return found
 
 
 def live_pins(profiles_dir):
     """{profile: number of terminals pinned to it right now}."""
     counts = {}
-    for _, profile, alive in _scan(profiles_dir):
+    for _, profile, alive, _kind in _scan(profiles_dir):
         if alive:
             counts[profile] = counts.get(profile, 0) + 1
     return counts
 
 
+def live_pin_kinds(profiles_dir):
+    """{profile: {kind: count}} for the pins alive right now."""
+    kinds = {}
+    for _, profile, alive, kind in _scan(profiles_dir):
+        if alive:
+            per = kinds.setdefault(profile, {})
+            per[kind] = per.get(kind, 0) + 1
+    return kinds
+
+
 def clean_dead_pins(profiles_dir):
     """Drop pins left by terminals that were closed without `exit`."""
-    for path, _, alive in _scan(profiles_dir):
+    for path, _, alive, _kind in _scan(profiles_dir):
         if not alive:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path)
