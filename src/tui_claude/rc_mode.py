@@ -24,6 +24,8 @@ import subprocess
 import sys
 import time
 
+from . import sharing
+
 TEMPLATE_NAME = "tui-claude-rc@.service"
 DROPIN_NAME = "tui-claude.conf"
 CLAUDE_ENV = "TUI_CLAUDE_RC_CLAUDE"
@@ -168,12 +170,76 @@ def is_trusted(profile_dir, workdir):
     A service has no terminal to answer the trust prompt, so an untrusted
     folder would fail on every start.
     """
+    return _trusted_in(os.path.join(profile_dir, "claude.json"), workdir)
+
+
+def _trusted_in(path, workdir):
     try:
-        with open(os.path.join(profile_dir, "claude.json"), encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             projects = json.load(handle).get("projects") or {}
     except (OSError, ValueError, AttributeError):
         return False
     return bool((projects.get(workdir) or {}).get("hasTrustDialogAccepted"))
+
+
+def trusted_anywhere(profiles_dir, profile, workdir):
+    """Trusted in `profile`, or, for a profile in the shared pool, in the pool
+    or any other profile sharing it.
+
+    Profiles in the pool share their config, but it only reaches the others on
+    a switch or when a pinned terminal exits: a folder accepted a minute ago in
+    the active profile would otherwise look untrusted everywhere else.
+    """
+    if is_trusted(os.path.join(profiles_dir, profile), workdir):
+        return True
+    if not sharing.is_shared(profiles_dir, profile):
+        return False
+    if _trusted_in(os.path.join(sharing.pool_dir(profiles_dir), "claude.shared.json"), workdir):
+        return True
+    for other in sorted(os.listdir(profiles_dir)):
+        if (other != profile and not other.startswith("_")
+                and os.path.isdir(os.path.join(profiles_dir, other))
+                and sharing.is_shared(profiles_dir, other)
+                and is_trusted(os.path.join(profiles_dir, other), workdir)):
+            return True
+    return False
+
+
+def grant_trust(profile_dir, workdir):
+    """Record in the profile that Claude Code may work in `workdir`, as its
+    own trust question would. Only for a folder the user approved."""
+    path = os.path.join(profile_dir, "claude.json")
+    data = sharing.load_json(path)
+    entry = data.setdefault("projects", {}).setdefault(workdir, {})
+    if entry.get("hasTrustDialogAccepted") is True:
+        return
+    entry["hasTrustDialogAccepted"] = True
+    sharing.save_json(path, data)
+
+
+SESSIONS_SCOPE = "user:sessions:claude_code"
+
+
+def login_problem(profile_dir, now=time.time):
+    """Why this profile's login cannot run Remote Control, or None.
+
+    Read from the profile's saved login only, without the network: Remote
+    Control needs a claude.ai login (not an API key or a long-lived token)
+    whose refresh token has not expired.
+    """
+    try:
+        with open(os.path.join(profile_dir, ".credentials.json"), encoding="utf-8") as handle:
+            oauth = json.load(handle).get("claudeAiOauth") or {}
+    except (OSError, ValueError, AttributeError):
+        oauth = {}
+    if not oauth.get("refreshToken") and not oauth.get("scopes"):
+        return "This profile is not logged in to claude.ai."
+    if SESSIONS_SCOPE not in (oauth.get("scopes") or []):
+        return "This profile's login cannot be used for Remote Control (log in again with claude.ai)."
+    expires = oauth.get("refreshTokenExpiresAt")
+    if isinstance(expires, (int, float)) and expires and expires / 1000 < now():
+        return "This profile's login has expired."
+    return None
 
 
 def _out(run, argv):

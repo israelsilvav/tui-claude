@@ -161,11 +161,16 @@ The Status column shows `▲` while it runs, `↻` while it waits to retry and
 `tui-claude rc status` shows why, `tui-claude rc logs work` shows the rest, and
 a desktop notification says so once, if you are logged in to one.
 
-Sessions opened remotely start in the folder you chose, which Claude Code must
-already trust in that profile: a service cannot answer the trust question.
-`tui-claude rc on` tells you how when it does not. It cannot be your home
-folder: Claude Code never saves trust for it, so Remote Control would stop as
-soon as it starts. While a profile is kept
+Several profiles can be turned on at once: `tui-claude rc on work personal`.
+Sessions opened remotely start in the folder you chose (default: the current
+one), which Claude Code must trust: a service cannot answer that question, so
+`rc on` asks it instead, once per folder, and records your answer (`--trust`
+answers yes without a terminal). A folder trusted in one profile of the shared
+pool counts for the others. It cannot be your home folder: Claude Code never
+saves trust for it, so Remote Control would stop as soon as it starts.
+
+`rc on` also checks that the profile is logged in to claude.ai in a way Remote
+Control accepts, and offers to log in when it is not. While a profile is kept
 connected it cannot be renamed, removed or re-shared; press `O` to turn it off
 first.
 

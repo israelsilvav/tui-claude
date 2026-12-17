@@ -202,10 +202,23 @@ def trust(tui, name, folder):
     data.setdefault("projects", {})[folder] = {"hasTrustDialogAccepted": True}
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(data, handle)
+    login(tui, name)   # a trusted folder is only half of a profile ready to go
 
 
-def rc(tui, *args, run=None, which=found):
-    return tui.run_rc(list(args), run=run or FakeRun(SYSTEMD), which=which)
+FUTURE = 4102444800000   # 2100-01-01, in ms like Claude Code writes it
+
+
+def login(tui, name, scopes=("user:inference", "user:sessions:claude_code"),
+          refresh_expires=FUTURE):
+    oauth = {"scopes": list(scopes), "expiresAt": FUTURE,
+             "refreshTokenExpiresAt": refresh_expires}
+    with open(os.path.join(tui.PROFILES_DIR, name, ".credentials.json"), "w",
+              encoding="utf-8") as handle:
+        json.dump({"claudeAiOauth": oauth}, handle)
+
+
+def rc(tui, *args, run=None, which=found, ask=None):
+    return tui.run_rc(list(args), run=run or FakeRun(SYSTEMD), which=which, ask=ask)
 
 
 def test_rc_on_with_dir(tui, tmp_path, capsys):
@@ -497,3 +510,165 @@ def test_rc_on_records_the_current_path(tui, tmp_path, monkeypatch):
 
     with open(rc_mode.dropin_path(tui.UNIT_DIR, "work"), encoding="utf-8") as handle:
         assert 'Environment="PATH=/opt/tools/bin:/usr/bin"' in handle.read()
+
+
+# --- one command, no detours --------------------------------------------------------------
+
+def trusted_in(tui, name, folder):
+    with open(os.path.join(tui.PROFILES_DIR, name, "claude.json"), encoding="utf-8") as handle:
+        projects = json.load(handle).get("projects", {})
+    return bool(projects.get(folder, {}).get("hasTrustDialogAccepted"))
+
+
+def test_trust_given_in_another_shared_profile_counts(tui, tmp_path):
+    tui.add_profile("work", share=True)
+    tui.add_profile("personal", share=True)
+    trust(tui, "personal", str(tmp_path))
+    login(tui, "work")
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path)) == 0
+    assert trusted_in(tui, "work", str(tmp_path)), "written where the service reads it"
+
+
+def test_trust_in_another_profile_does_not_reach_an_isolated_one(tui, tmp_path, capsys):
+    tui.add_profile("work")
+    tui.add_profile("personal", share=True)
+    trust(tui, "personal", str(tmp_path))
+    login(tui, "work")
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path)) == 1
+    assert "trust" in capsys.readouterr().err
+
+
+def test_rc_on_asks_to_trust_and_records_it(tui, tmp_path):
+    tui.add_profile("work")
+    login(tui, "work")
+    questions = []
+
+    def ask(prompt):
+        questions.append(prompt)
+        return "y"
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path), ask=ask) == 0
+
+    assert any(str(tmp_path) in q and "[y/N]" in q for q in questions)
+    assert trusted_in(tui, "work", str(tmp_path))
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == ["work"]
+
+
+def test_declining_trust_changes_nothing(tui, tmp_path):
+    tui.add_profile("work")
+    login(tui, "work")
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path), ask=lambda _: "") == 1
+
+    assert not trusted_in(tui, "work", str(tmp_path)) if os.path.exists(
+        os.path.join(tui.PROFILES_DIR, "work", "claude.json")) else True
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == []
+
+
+def test_trust_flag_grants_without_asking(tui, tmp_path):
+    tui.add_profile("work")
+    login(tui, "work")
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path), "--trust") == 0
+    assert trusted_in(tui, "work", str(tmp_path))
+
+
+def test_without_a_terminal_the_refusal_names_the_flag(tui, tmp_path, capsys):
+    tui.add_profile("work")
+    login(tui, "work")
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path)) == 1
+    assert "--trust" in capsys.readouterr().err
+
+
+def test_several_profiles_in_one_command(tui, tmp_path):
+    for name in ("work", "personal"):
+        tui.add_profile(name, share=True)
+        login(tui, name)
+    answers = []
+
+    def ask(prompt):
+        answers.append(prompt)
+        return "y"
+
+    assert rc(tui, "on", "work", "personal", "--dir", str(tmp_path), ask=ask) == 0
+
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == ["personal", "work"]
+    assert len(answers) == 1, "one trust question for one folder"
+
+
+def test_rc_off_several_profiles(tui):
+    for name in ("work", "personal"):
+        tui.add_profile(name)
+        mark(tui, name)
+
+    assert rc(tui, "off", "work", "personal") == 0
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == []
+
+
+# --- the login ---------------------------------------------------------------------------
+
+def test_login_problem_without_credentials(tui):
+    tui.add_profile("work")
+    assert "not logged in" in rc_mode.login_problem(os.path.join(tui.PROFILES_DIR, "work"))
+
+
+def test_login_problem_without_the_sessions_scope(tui):
+    tui.add_profile("work")
+    login(tui, "work", scopes=("user:inference",))
+    assert "Remote Control" in rc_mode.login_problem(os.path.join(tui.PROFILES_DIR, "work"))
+
+
+def test_login_problem_when_the_refresh_token_expired(tui):
+    tui.add_profile("work")
+    login(tui, "work", refresh_expires=1000)
+    assert "expired" in rc_mode.login_problem(os.path.join(tui.PROFILES_DIR, "work"))
+
+
+def test_no_login_problem_when_ready(tui):
+    tui.add_profile("work")
+    login(tui, "work")
+    assert rc_mode.login_problem(os.path.join(tui.PROFILES_DIR, "work")) is None
+
+
+def test_rc_on_offers_to_log_in_and_runs_the_login_command(tui, tmp_path):
+    tui.add_profile("work")
+    trust(tui, "work", str(tmp_path))
+    os.remove(os.path.join(tui.PROFILES_DIR, "work", ".credentials.json"))
+
+    class LoggingIn(FakeRun):
+        def __call__(self, argv, **kwargs):
+            if kwargs.get("shell"):
+                self.login_env = kwargs.get("env", {})
+                login(tui, "work")
+            return super().__call__(argv, **kwargs)
+
+    run = LoggingIn(SYSTEMD)
+    assert rc(tui, "on", "work", "--dir", str(tmp_path), run=run, ask=lambda _: "y") == 0
+
+    assert run.login_env["CLAUDE_CONFIG_DIR"] == os.path.join(tui.PROFILES_DIR, "work")
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == ["work"]
+
+
+def test_rc_on_without_login_and_no_terminal_says_how(tui, tmp_path, capsys):
+    tui.add_profile("work")
+    trust(tui, "work", str(tmp_path))
+    os.remove(os.path.join(tui.PROFILES_DIR, "work", ".credentials.json"))
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path)) == 1
+    err = capsys.readouterr().err
+    assert "not logged in" in err and "[L]" in err
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == []
+
+
+# --- the service keeps the trust it was given ---------------------------------------------
+
+def test_rc_run_restores_the_trust_of_its_folder(tui, tmp_path, monkeypatch):
+    tui.add_profile("work", share=True)
+    monkeypatch.chdir(tmp_path)
+
+    tui.rc_run("work", execve=lambda *a: None)
+
+    assert trusted_in(tui, "work", str(tmp_path))

@@ -640,7 +640,7 @@ def rc_toggle_flow(selected, ask=input, say=print, run=subprocess.run):
             "start in the folder below.\n")
         here = os.getcwd()
         folder = ask(f"Folder for Remote Control sessions [{_home_short(here)}]: ").strip()
-        changed = rc_turn_on(selected, folder or here, run=run, say=say, fail=say)
+        changed = rc_turn_on(selected, folder or here, run=run, say=say, fail=say, ask=ask)
     if changed:
         state["message"] = f"Remote Control for '{selected}' is {'on' if selected in rc_mode.marked_profiles(UNIT_DIR) else 'off'}."
         state["message_style"] = "success"
@@ -1095,6 +1095,9 @@ def rc_run(name, execve=os.execve):
         print(f"Profile '{name}' does not exist.", file=sys.stderr)
         return 1
     prepare_tmp(name)
+    # Rebuilding the profile from the pool can drop the trust `rc on` recorded
+    # for this folder; the drop-in that started us is that approval.
+    rc_mode.grant_trust(os.path.join(PROFILES_DIR, name), os.getcwd())
     tmp_mode.register_pin(PROFILES_DIR, name, kind="rc")
     rc_mode.record_start(PROFILES_DIR, name)
     claude = os.environ.get(rc_mode.CLAUDE_ENV) or shutil.which("claude") or "claude"
@@ -1459,8 +1462,9 @@ def run_proxy(args):
 
 
 RC_USAGE = """\
-usage: tui-claude rc on  [PROFILE] [--dir FOLDER]   keep PROFILE's Remote Control connected
-       tui-claude rc off [PROFILE]                  stop it and stop starting it
+usage: tui-claude rc on  [PROFILE...] [--dir FOLDER] [--trust]
+                                                    keep each PROFILE's Remote Control connected
+       tui-claude rc off [PROFILE...]               stop it and stop starting it
        tui-claude rc status                         state of every profile kept connected
        tui-claude rc logs [PROFILE] [--lines N]     recent output of its service
 
@@ -1482,8 +1486,26 @@ def _home_short(path):
     return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
 
 
-def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, fail=_err):
-    """Mark `name` to keep its Remote Control connected. True if it did."""
+def _yes(answer, default=False):
+    answer = (answer or "").strip().lower()
+    return default if not answer else answer in ("y", "yes")
+
+
+def rc_login(name, run=subprocess.run):
+    """Run the login command for `name` only, like [L] in `tui-claude tmp`."""
+    prepare_tmp(name)
+    run(state["login_command"], shell=True, check=False,
+        env=tmp_mode.config_env(os.path.join(PROFILES_DIR, name), name))
+
+
+def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, fail=_err,
+               ask=None, trust=False):
+    """Mark `name` to keep its Remote Control connected. True if it did.
+
+    With `ask` (a terminal to ask on), an untrusted folder or a login that
+    cannot run Remote Control is asked about and fixed here, instead of
+    failing three times in the background. `trust` answers yes to the first.
+    """
     folder = os.path.abspath(os.path.expanduser(folder))
     profile_dir = os.path.join(PROFILES_DIR, name)
     if not os.path.isdir(folder):
@@ -1494,11 +1516,22 @@ def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, 
              "never saves trust for it, so it would stop at once. Pick a project "
              f"folder instead, e.g.: tui-claude rc on {shlex.quote(name)} --dir ~/projects")
         return False
-    if not rc_mode.is_trusted(profile_dir, folder):
-        fail(f"Claude Code does not trust {folder} in profile '{name}' yet, and a "
-             f"service cannot answer that question. Run it there once first:\n"
-             f"  cd {shlex.quote(folder)} && tui-claude tmp {shlex.quote(name)}\n"
-             f"  claude          # accept the trust question, then exit twice")
+    if not rc_mode.trusted_anywhere(PROFILES_DIR, name, folder):
+        question = (f"Trust {_home_short(folder)} for '{name}'? Sessions opened remotely "
+                    "can read, change and run files in it. [y/N]: ")
+        if not (trust or (ask and _yes(ask(question)))):
+            fail(f"Claude Code does not trust {_home_short(folder)} in profile '{name}', and "
+                 "a service cannot answer that question. Run this in a terminal to be "
+                 f"asked, or add --trust:\n  tui-claude rc on {shlex.quote(name)} "
+                 f"--dir {shlex.quote(folder)}")
+            return False
+    rc_mode.grant_trust(profile_dir, folder)
+    problem = rc_mode.login_problem(profile_dir)
+    if problem and ask and _yes(ask(f"'{name}': {problem} Log in now? [Y/n]: "), default=True):
+        rc_login(name, run=run)
+        problem = rc_mode.login_problem(profile_dir)
+    if problem:
+        fail(f"'{name}': {problem} Select it in tui-claude and press [L], then try again.")
         return False
     claude = which("claude")
     if not claude:
@@ -1540,8 +1573,14 @@ def rc_status_text(run=subprocess.run):
     return "\n".join(lines)
 
 
-def run_rc(args, run=subprocess.run, which=shutil.which):
-    """Dispatch `tui-claude rc <subcommand>`."""
+_ASK_IF_TERMINAL = object()
+
+
+def run_rc(args, run=subprocess.run, which=shutil.which, ask=_ASK_IF_TERMINAL):
+    """Dispatch `tui-claude rc <subcommand>`. `ask` is how to ask a question
+    (default: input, when there is a terminal); None never asks."""
+    if ask is _ASK_IF_TERMINAL:
+        ask = input if sys.stdin.isatty() else None
     if not args or args[0] in ("-h", "--help"):
         print(RC_USAGE)
         return 0
@@ -1556,13 +1595,16 @@ def run_rc(args, run=subprocess.run, which=shutil.which):
         if rest[i] in ("--dir", "--lines") and i + 1 < len(rest):
             options[rest[i]] = rest[i + 1]
             i += 2
+        elif rest[i] == "--trust" and sub == "on":
+            options["--trust"] = True
+            i += 1
         elif rest[i].startswith("-"):
             _err(RC_USAGE)
             return 2
         else:
             positionals.append(rest[i])
             i += 1
-    if len(positionals) > 1:
+    if len(positionals) > 1 and sub not in ("on", "off"):
         _err(RC_USAGE)
         return 2
     explicit = positionals[0] if positionals else None
@@ -1584,14 +1626,30 @@ def run_rc(args, run=subprocess.run, which=shutil.which):
         print(rc_mode.logs(name, lines=lines, run=run), end="")
         return 0
     if sub in ("on", "off"):
-        name, code = pick_profile(explicit, mode="rc")
-        if name is None:
-            return code
+        names = positionals
+        if not names:
+            name, code = pick_profile(None, mode="rc")
+            if name is None:
+                return code
+            names = [name]
+        else:
+            refresh_profiles()
+            if os.path.lexists(CLAUDE_DIR) and not is_link(CLAUDE_DIR):
+                _err(UNMANAGED)
+                return 1
+            missing = [n for n in names if n not in state["profiles"]]
+            if missing:
+                _err(f"Profile '{missing[0]}' does not exist.")
+                return 1
         if sub == "off":
-            rc_turn_off(name, run=run)
+            for name in names:
+                rc_turn_off(name, run=run)
             return 0
         folder = options.get("--dir", os.getcwd())
-        return 0 if rc_turn_on(name, folder, run=run, which=which) else 1
+        failed = [name for name in names
+                  if not rc_turn_on(name, folder, run=run, which=which, ask=ask,
+                                    trust=options.get("--trust", False))]
+        return 1 if failed else 0
     _err(RC_USAGE)
     return 2
 
