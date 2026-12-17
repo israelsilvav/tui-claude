@@ -672,3 +672,37 @@ def test_rc_run_restores_the_trust_of_its_folder(tui, tmp_path, monkeypatch):
     tui.rc_run("work", execve=lambda *a: None)
 
     assert trusted_in(tui, "work", str(tmp_path))
+
+
+# --- fast paths: no pool scan, no repair ---------------------------------------------------
+
+def forbid_full_refresh(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("walked the pool")
+    monkeypatch.setattr(sharing, "pool_summary", boom)
+    monkeypatch.setattr(sharing, "repair_sharing", boom)
+
+
+def test_rc_run_skips_the_full_refresh(tui, tmp_path, monkeypatch):
+    tui.add_profile("work")
+    monkeypatch.chdir(tmp_path)
+    forbid_full_refresh(monkeypatch)
+
+    assert tui.rc_run("work", execve=lambda *a: None) == 0
+    assert tmp_mode.live_pin_kinds(tui.PROFILES_DIR) == {"work": {"rc": 1}}
+
+
+def test_rc_on_skips_the_full_refresh(tui, tmp_path, monkeypatch):
+    tui.add_profile("work")
+    trust(tui, "work", str(tmp_path))
+    forbid_full_refresh(monkeypatch)
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path)) == 0
+
+
+def test_rc_off_skips_the_full_refresh(tui, monkeypatch):
+    tui.add_profile("work")
+    mark(tui, "work")
+    forbid_full_refresh(monkeypatch)
+
+    assert rc(tui, "off", "work") == 0

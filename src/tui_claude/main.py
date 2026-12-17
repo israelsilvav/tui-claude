@@ -267,6 +267,18 @@ def refresh_profiles():
     elif state["selected_index"] >= len(state["profiles"]):
         state["selected_index"] = len(state["profiles"]) - 1
 
+def refresh_basics():
+    """What `rc` and a Remote Control service need: profile names, the active
+    profile and live pins. Unlike refresh_profiles, no migration, no repair
+    and no walk of the pool, which can take half a minute on a large one."""
+    state["profiles"] = sorted(
+        name for name in (os.listdir(PROFILES_DIR) if os.path.isdir(PROFILES_DIR) else [])
+        if not name.startswith("_") and os.path.isdir(os.path.join(PROFILES_DIR, name)))
+    tmp_mode.clean_dead_pins(PROFILES_DIR)
+    state["pins"] = tmp_mode.live_pins(PROFILES_DIR)
+    state["active_profile"] = linked_profile()
+
+
 def refuse_pinned(name):
     """A profile in use by a pinned terminal, the proxy or a Remote Control
     service must not move under it: its CLAUDE_CONFIG_DIR would point at a
@@ -1090,7 +1102,7 @@ def run_tmp(name=None):
 def rc_run(name, execve=os.execve):
     """`_rc-run`, the service's ExecStart: prepare `name` like tmp mode, pin
     it to this process, then exec Remote Control (exec keeps the pid)."""
-    refresh_profiles()
+    refresh_basics()
     if name not in state["profiles"]:
         print(f"Profile '{name}' does not exist.", file=sys.stderr)
         return 1
@@ -1633,7 +1645,7 @@ def run_rc(args, run=subprocess.run, which=shutil.which, ask=_ASK_IF_TERMINAL):
                 return code
             names = [name]
         else:
-            refresh_profiles()
+            refresh_basics()
             if os.path.lexists(CLAUDE_DIR) and not is_link(CLAUDE_DIR):
                 _err(UNMANAGED)
                 return 1
