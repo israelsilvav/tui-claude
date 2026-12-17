@@ -53,6 +53,7 @@ state = {
     "tmp_mode": False,   # True when started as `tui-claude tmp`
     "pick_mode": None,   # "proxy" or "rc" while picking a profile for a command
     "proxies": {"server": None, "client": None},
+    "rc": {},            # profile kept connected -> running|waiting|failing|stopped
 }
 
 USAGE = """\
@@ -70,7 +71,7 @@ usage: tui-claude            manage profiles; Enter switches the global profile
        tui-claude rc status                    state of every profile kept connected
        tui-claude rc --help                    detailed Remote Control options"""
 
-# One column each: the status cell has 13.
+# One column each, so the widest status cell ("  inactive ◆9 ▲") is 15.
 RC_MARKS = {"running": "▲", "waiting": "↻", "failing": "✕", "stopped": "·"}
 
 UNMANAGED = ("~/.claude has not been migrated yet. Close every "
@@ -248,6 +249,10 @@ def refresh_profiles():
     tmp_mode.clean_dead_pins(PROFILES_DIR)
     state["pins"] = tmp_mode.live_pins(PROFILES_DIR)
     state["proxies"] = proxy.active_proxies(PROFILES_DIR)
+    state["rc"] = {}
+    if rc_mode.refusal(systemctl=SYSTEMCTL) is None:
+        for name in rc_mode.marked_profiles(UNIT_DIR):
+            state["rc"][name] = rc_mode.status(PROFILES_DIR, name, systemctl=SYSTEMCTL)["state"]
 
     state["sharing"] = {name: sharing.is_shared(PROFILES_DIR, name)
                         for name in state["profiles"]}
@@ -615,6 +620,42 @@ def _run_profile_flow(event, flow):
     asyncio.create_task(run_flow())
 
 
+def rc_toggle_flow(selected, ask=input, say=print, run=subprocess.run):
+    """[O]: keep `selected`'s Remote Control connected, or stop doing so.
+    Returns True if it changed anything."""
+    refusal = rc_mode.refusal(systemctl=SYSTEMCTL)
+    if refusal:
+        state["message"] = refusal
+        state["message_style"] = "error"
+        return False
+    say(f"=== REMOTE CONTROL: {selected} ===\n")
+    if selected in rc_mode.marked_profiles(UNIT_DIR):
+        answer = ask(f"Turn off Remote Control for '{selected}'? [y/N]: ")
+        if answer.strip().lower() != "y":
+            return False
+        changed = rc_turn_off(selected, run=run, say=say)
+    else:
+        say("Keeps `claude remote-control` running for this profile, started at login\n"
+            "and restarted when it stops. Sessions opened from claude.ai or the app\n"
+            "start in the folder below.\n")
+        home = os.path.expanduser("~")
+        folder = ask(f"Folder for Remote Control sessions [{_home_short(home)}]: ").strip()
+        changed = rc_turn_on(selected, folder or home, run=run, say=say, fail=say)
+    if changed:
+        state["message"] = f"Remote Control for '{selected}' is {'on' if selected in rc_mode.marked_profiles(UNIT_DIR) else 'off'}."
+        state["message_style"] = "success"
+    return changed
+
+
+@kb.add("o")
+def do_toggle_rc(event):
+    def flow(selected):
+        rc_toggle_flow(selected)
+        print("Press Enter to return to the TUI...")
+        input()
+    _run_profile_flow(event, flow)
+
+
 @kb.add("n")
 @kb.add("f2")
 def do_rename(event):
@@ -870,17 +911,21 @@ def get_screen_text():
         cli = proxies["client"]
         tokens.append(("", " Proxy client: "))
         tokens.append(("class:shared", f"● {cli['profile']} (http://{cli['host']}:{cli['port']} -> {cli['upstream']})\n"))
+    if state["rc"]:
+        tokens.append(("", " Remote Control: "))
+        tokens.append(("class:shared", "  ".join(
+            f"{RC_MARKS[st]} {name}" for name, st in sorted(state["rc"].items())) + "\n"))
     tokens.append(("", "\n"))
 
     # Profile List Table
-    tokens.append(("class:border", " ┌──────────────────────────────┬───────────────┬──────────────┐\n"))
-    tokens.append(("class:border", " │ Profile Name                 │ Status        │ Data         │\n"))
-    tokens.append(("class:border", " ├──────────────────────────────┼───────────────┼──────────────┤\n"))
+    tokens.append(("class:border", " ┌────────────────────────────┬─────────────────┬──────────────┐\n"))
+    tokens.append(("class:border", " │ Profile Name               │ Status          │ Data         │\n"))
+    tokens.append(("class:border", " ├────────────────────────────┼─────────────────┼──────────────┤\n"))
 
     if not state["profiles"]:
         tokens.append(("class:border", " │ "))
-        tokens.append(("class:error", "No profiles found.           "))
-        tokens.append(("class:border", " │               │              │\n"))
+        tokens.append(("class:error", f"{'No profiles found.':<26}"))
+        tokens.append(("class:border", " │                 │              │\n"))
     else:
         for idx, name in enumerate(state["profiles"]):
             is_selected = (idx == state["selected_index"])
@@ -906,21 +951,23 @@ def get_screen_text():
             status_text = "● ACTIVE" if is_active else "  inactive"
             pins = state["pins"].get(name, 0)
             if pins:
-                status_text += f" ◆{min(pins, 9)}"   # 13 columns at most
+                status_text += f" ◆{min(pins, 9)}"
+            if name in state["rc"]:
+                status_text += f" {RC_MARKS[state['rc'][name]]}"   # 15 columns at most
             is_sharing = state["sharing"].get(name, False)
             data_text = "⇄ shared" if is_sharing else "⊘ isolated"
             data_style = row_style if is_selected else (
                 "class:shared" if is_sharing else "class:inactive")
 
             tokens.append(("class:border", " │ "))
-            tokens.append((row_style, f"{name:<28}"))
+            tokens.append((row_style, f"{name:<26}"))
             tokens.append(("class:border", " │ "))
-            tokens.append((status_style, f"{status_text:<13}"))
+            tokens.append((status_style, f"{status_text:<15}"))
             tokens.append(("class:border", " │ "))
             tokens.append((data_style, f"{data_text:<12}"))
             tokens.append(("class:border", " │\n"))
 
-    tokens.append(("class:border", " └──────────────────────────────┴───────────────┴──────────────┘\n"))
+    tokens.append(("class:border", " └────────────────────────────┴─────────────────┴──────────────┘\n"))
 
     if state["pool"]:
         shared_count = sum(1 for v in state["sharing"].values() if v)
@@ -954,6 +1001,8 @@ def get_screen_text():
     tokens.append(("class:help-desc", " Login  "))
     tokens.append(("class:help-key", " [S]"))
     tokens.append(("class:help-desc", " Share Data  "))
+    tokens.append(("class:help-key", " [O]"))
+    tokens.append(("class:help-desc", " Always On  "))
     tokens.append(("class:help-key", " [C]"))
     tokens.append(("class:help-desc", " Set Command  "))
     tokens.append(("class:help-key", " [Q]"))

@@ -334,3 +334,106 @@ def test_rc_help(tui, capsys):
 
 def test_usage_mentions_rc(tui):
     assert "tui-claude rc" in tui.USAGE
+
+
+# --- the screen ------------------------------------------------------------------------
+
+def render(tui):
+    return "".join(text for _, text in tui.get_screen_text())
+
+
+def with_states(tui, monkeypatch, states):
+    """Marked profiles report `states` ({name: state}) on refresh."""
+    for name in states:
+        mark(tui, name)
+    monkeypatch.setattr(rc_mode, "status", lambda profiles, name, **kw: {
+        "state": states[name], "failures": 0, "last_error": ""})
+    monkeypatch.setattr(rc_mode, "refusal", lambda **kw: None)
+    tui.refresh_profiles()
+
+
+def table_rows(screen):
+    return [line for line in screen.splitlines() if line.startswith(" │")]
+
+
+def test_status_cell_shows_rc_marks(tui, monkeypatch):
+    for name in ("work", "personal", "client-x"):
+        tui.add_profile(name)
+    with_states(tui, monkeypatch, {"work": "running", "personal": "waiting",
+                                   "client-x": "failing"})
+    rows = {r.split("│")[1].strip(): r.split("│")[2] for r in table_rows(render(tui))}
+
+    assert rows["work"].strip().endswith("▲")
+    assert rows["personal"].strip().endswith("↻")
+    assert rows["client-x"].strip().endswith("✕")
+    assert rows["default"].strip() in ("● ACTIVE", "inactive")
+
+
+def test_widest_status_still_fits(tui, monkeypatch):
+    tui.add_profile("work")
+    for _ in range(9):
+        tmp_mode.register_pin(tui.PROFILES_DIR, "work", os.getpid())
+    with_states(tui, monkeypatch, {"work": "running"})
+    screen = render(tui)
+    table = [line for line in screen.splitlines()
+             if (line.startswith(" │") or "┬" in line or "┴" in line)
+             and "PROFILE MANAGER" not in line]   # not the title box
+    widths = {len(line) for line in table}
+
+    assert len(widths) == 1, "every row lines up with the borders"
+
+
+def test_banner_lists_rc_profiles(tui, monkeypatch):
+    tui.add_profile("work")
+    tui.add_profile("personal")
+    with_states(tui, monkeypatch, {"work": "running", "personal": "failing"})
+
+    assert "Remote Control: ✕ personal  ▲ work" in render(tui), "same order as the table"
+
+
+def test_no_banner_without_rc(tui):
+    assert "Remote Control:" not in render(tui)
+
+
+def test_footer_has_always_on_key(tui):
+    screen = render(tui)
+    assert "[O]" in screen and "Always On" in screen
+
+
+def test_toggle_flow_on_accepts_default_home(tui, monkeypatch):
+    tui.add_profile("work")
+    seen = {}
+    monkeypatch.setattr(tui, "rc_turn_on",
+                        lambda name, folder, **kw: seen.update(name=name, folder=folder) or True)
+
+    assert tui.rc_toggle_flow("work", ask=lambda _: "", say=lambda *a: None) is True
+    assert seen == {"name": "work", "folder": os.path.expanduser("~")}
+
+
+def test_toggle_flow_on_takes_a_folder(tui, monkeypatch):
+    tui.add_profile("work")
+    seen = {}
+    monkeypatch.setattr(tui, "rc_turn_on",
+                        lambda name, folder, **kw: seen.update(folder=folder) or True)
+
+    tui.rc_toggle_flow("work", ask=lambda _: "/srv/code", say=lambda *a: None)
+    assert seen["folder"] == "/srv/code"
+
+
+def test_toggle_flow_off_confirms(tui, monkeypatch):
+    tui.add_profile("work")
+    mark(tui, "work")
+    calls = []
+    monkeypatch.setattr(tui, "rc_turn_off", lambda name, **kw: calls.append(name) or True)
+
+    assert tui.rc_toggle_flow("work", ask=lambda _: "n", say=lambda *a: None) is False
+    assert tui.rc_toggle_flow("work", ask=lambda _: "y", say=lambda *a: None) is True
+    assert calls == ["work"]
+
+
+def test_toggle_flow_refused_without_systemd(tui, monkeypatch):
+    tui.add_profile("work")
+    monkeypatch.setattr(rc_mode, "refusal", lambda **kw: rc_mode.REFUSAL)
+
+    assert tui.rc_toggle_flow("work", ask=lambda _: "", say=lambda *a: None) is False
+    assert "systemd" in tui.state["message"]
