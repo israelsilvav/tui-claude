@@ -68,6 +68,7 @@ RestartSec=30s
 RestartSteps=6
 RestartMaxDelaySec=1h
 KillMode=mixed
+TimeoutStopSec=15s
 
 [Install]
 WantedBy=default.target
@@ -301,7 +302,9 @@ def enable(unit_dir, profile, workdir, claude_bin, python,
         raise ServiceError((result.stderr or "").strip()
                            or f"systemctl exited with {result.returncode}")
     if dropin == "changed":
-        run([systemctl, "--user", "restart", unit_name(profile)], check=False)
+        # --no-block: stopping the old Remote Control can take a while, and
+        # systemd finishes the restart on its own.
+        run([systemctl, "--user", "restart", "--no-block", unit_name(profile)], check=False)
 
 
 def disable(unit_dir, profile, run=subprocess.run, systemctl="systemctl"):

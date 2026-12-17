@@ -321,7 +321,7 @@ def test_changing_the_folder_restarts_a_running_service(tmp_path):
     rc_mode.enable(str(tmp_path), "work", "/elsewhere", "/opt/claude", "/usr/bin/python3",
                    run=run)
 
-    assert run.ran("systemctl", "--user", "restart", "tui-claude-rc@work.service")
+    assert run.ran("systemctl", "--user", "restart", "--no-block", "tui-claude-rc@work.service")
 
 
 def test_enabling_unchanged_does_not_restart(tmp_path):
@@ -349,3 +349,17 @@ def test_enable_reports_a_failed_systemctl(tmp_path):
 
     with pytest.raises(rc_mode.ServiceError, match="Access denied"):
         enable(str(tmp_path), Failing(NEW))
+
+
+def test_restart_does_not_wait_for_the_old_process(tmp_path):
+    run = FakeRun(NEW)
+    enable(str(tmp_path), run)
+    rc_mode.enable(str(tmp_path), "work", "/elsewhere", "/opt/claude", "/usr/bin/python3",
+                   run=run)
+
+    restart = run.ran("systemctl", "--user", "restart")[0]
+    assert "--no-block" in restart, "rc on answers at once; systemd restarts it behind"
+
+
+def test_template_caps_how_long_a_stop_waits():
+    assert parse(rc_mode.template_text())["Service"]["TimeoutStopSec"] == "15s"
