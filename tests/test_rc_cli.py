@@ -400,14 +400,44 @@ def test_footer_has_always_on_key(tui):
     assert "[O]" in screen and "Always On" in screen
 
 
-def test_toggle_flow_on_accepts_default_home(tui, monkeypatch):
+def test_toggle_flow_on_defaults_to_the_current_folder(tui, monkeypatch, tmp_path):
     tui.add_profile("work")
+    monkeypatch.chdir(tmp_path)
     seen = {}
     monkeypatch.setattr(tui, "rc_turn_on",
                         lambda name, folder, **kw: seen.update(name=name, folder=folder) or True)
 
     assert tui.rc_toggle_flow("work", ask=lambda _: "", say=lambda *a: None) is True
-    assert seen == {"name": "work", "folder": os.path.expanduser("~")}
+    assert seen == {"name": "work", "folder": str(tmp_path)}
+
+
+def test_rc_on_defaults_to_the_current_folder(tui, monkeypatch, tmp_path):
+    tui.add_profile("work")
+    folder = tmp_path / "project"
+    folder.mkdir()
+    trust(tui, "work", str(folder))
+    monkeypatch.chdir(folder)
+
+    assert rc(tui, "on", "work") == 0
+
+    with open(rc_mode.dropin_path(tui.UNIT_DIR, "work"), encoding="utf-8") as handle:
+        assert f"WorkingDirectory={folder}" in handle.read()
+
+
+def test_rc_on_refuses_the_home_folder(tui, monkeypatch, tmp_path, capsys):
+    """Claude Code never saves trust for the home folder, so Remote Control
+    exits there at once with "Workspace not trusted" when it has no terminal."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    tui.add_profile("work")
+    trust(tui, "work", str(home))
+
+    assert rc(tui, "on", "work", "--dir", str(home)) == 1
+
+    err = capsys.readouterr().err
+    assert "home folder" in err and "--dir" in err
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == []
 
 
 def test_toggle_flow_on_takes_a_folder(tui, monkeypatch):

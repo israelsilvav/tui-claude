@@ -140,13 +140,13 @@ claude.ai/code or the Claude app, but only while that command runs. Press `O`
 on a profile, or use the command line, to keep it running in the background:
 
 ```
-$ tui-claude rc on work                  # sessions start in your home folder
-Remote Control for 'work' is on (folder: ~).
+$ cd ~/projects && tui-claude rc on work     # sessions start in this folder
+Remote Control for 'work' is on (folder: ~/projects).
 $ tui-claude rc on personal --dir ~/code
 Remote Control for 'personal' is on (folder: ~/code).
 $ tui-claude rc status
 ▲ personal             running  ~/code
-▲ work                 running  ~
+▲ work                 running  ~/projects
 $ tui-claude rc off work
 Remote Control for 'work' is off.
 ```
@@ -163,7 +163,9 @@ a desktop notification says so once, if you are logged in to one.
 
 Sessions opened remotely start in the folder you chose, which Claude Code must
 already trust in that profile: a service cannot answer the trust question.
-`tui-claude rc on` tells you how when it does not. While a profile is kept
+`tui-claude rc on` tells you how when it does not. It cannot be your home
+folder: Claude Code never saves trust for it, so Remote Control would stop as
+soon as it starts. While a profile is kept
 connected it cannot be renamed, removed or re-shared; press `O` to turn it off
 first.
 

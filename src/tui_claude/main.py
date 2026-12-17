@@ -638,9 +638,9 @@ def rc_toggle_flow(selected, ask=input, say=print, run=subprocess.run):
         say("Keeps `claude remote-control` running for this profile, started at login\n"
             "and restarted when it stops. Sessions opened from claude.ai or the app\n"
             "start in the folder below.\n")
-        home = os.path.expanduser("~")
-        folder = ask(f"Folder for Remote Control sessions [{_home_short(home)}]: ").strip()
-        changed = rc_turn_on(selected, folder or home, run=run, say=say, fail=say)
+        here = os.getcwd()
+        folder = ask(f"Folder for Remote Control sessions [{_home_short(here)}]: ").strip()
+        changed = rc_turn_on(selected, folder or here, run=run, say=say, fail=say)
     if changed:
         state["message"] = f"Remote Control for '{selected}' is {'on' if selected in rc_mode.marked_profiles(UNIT_DIR) else 'off'}."
         state["message_style"] = "success"
@@ -1468,7 +1468,8 @@ Runs `claude remote-control` for the profile as a systemd user service: it
 starts when you log in (at boot too, with `loginctl enable-linger`) and is
 restarted when it stops, every 30s at first and then up to once an hour.
 Sessions opened from claude.ai or the Claude app start in FOLDER (default:
-your home folder), which Claude Code must already trust in that profile.
+the current folder), which Claude Code must already trust in that profile.
+It cannot be your home folder: Claude Code never saves trust for it.
 Without PROFILE, on and off open the profile picker. Linux only."""
 
 
@@ -1487,6 +1488,11 @@ def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, 
     profile_dir = os.path.join(PROFILES_DIR, name)
     if not os.path.isdir(folder):
         fail(f"Folder '{folder}' does not exist.")
+        return False
+    if os.path.realpath(folder) == os.path.realpath(os.path.expanduser("~")):
+        fail("Remote Control cannot run in your home folder as a service: Claude Code "
+             "never saves trust for it, so it would stop at once. Pick a project "
+             f"folder instead, e.g.: tui-claude rc on {shlex.quote(name)} --dir ~/projects")
         return False
     if not rc_mode.is_trusted(profile_dir, folder):
         fail(f"Claude Code does not trust {folder} in profile '{name}' yet, and a "
@@ -1584,7 +1590,7 @@ def run_rc(args, run=subprocess.run, which=shutil.which):
         if sub == "off":
             rc_turn_off(name, run=run)
             return 0
-        folder = options.get("--dir", os.path.expanduser("~"))
+        folder = options.get("--dir", os.getcwd())
         return 0 if rc_turn_on(name, folder, run=run, which=which) else 1
     _err(RC_USAGE)
     return 2
