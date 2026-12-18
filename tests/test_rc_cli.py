@@ -9,12 +9,14 @@ import json
 import os
 import signal
 import subprocess
+import sys
 
 import pytest
 
 from tui_claude import rc_mode, sharing, tmp_mode
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="Remote Control services are Linux only")
+pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"),
+                                reason="Remote Control services are Linux only")
 
 
 @pytest.fixture(autouse=True)
@@ -70,9 +72,13 @@ def test_unit_dir_lives_in_the_sandbox(tui, tmp_path):
     assert tui.UNIT_DIR == os.path.join(str(tmp_path), "systemd-user")
 
 
-def test_rc_run_prepares_pins_and_execs_claude(tui, monkeypatch):
+def test_rc_run_prepares_pins_and_execs_claude(tui, monkeypatch, tmp_path):
     tui.add_profile("work")
-    monkeypatch.setenv(rc_mode.CLAUDE_ENV, "/opt/claude")
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text("")
+    claude.chmod(0o755)
+    monkeypatch.setenv(rc_mode.CLAUDE_ENV, str(claude))
     seen = {}
 
     def fake_execve(path, argv, env):
@@ -80,8 +86,8 @@ def test_rc_run_prepares_pins_and_execs_claude(tui, monkeypatch):
 
     assert tui.rc_run("work", execve=fake_execve) == 0
 
-    assert seen["path"] == "/opt/claude"
-    assert seen["argv"] == ["/opt/claude", "remote-control", "--name", "work"]
+    assert seen["path"] == str(claude)
+    assert seen["argv"] == [str(claude), "remote-control", "--name", "work"]
     assert seen["env"]["CLAUDE_CONFIG_DIR"] == os.path.join(tui.PROFILES_DIR, "work")
     assert seen["env"][tmp_mode.PROFILE_ENV] == "work"
     assert tmp_mode.live_pin_kinds(tui.PROFILES_DIR) == {"work": {"rc": 1}}
@@ -415,6 +421,7 @@ def test_footer_has_always_on_key(tui):
 
 def test_toggle_flow_on_defaults_to_the_current_folder(tui, monkeypatch, tmp_path):
     tui.add_profile("work")
+    monkeypatch.setattr(rc_mode, "refusal", lambda **kw: None)
     monkeypatch.chdir(tmp_path)
     seen = {}
     monkeypatch.setattr(tui, "rc_turn_on",
@@ -455,6 +462,7 @@ def test_rc_on_refuses_the_home_folder(tui, monkeypatch, tmp_path, capsys):
 
 def test_toggle_flow_on_takes_a_folder(tui, monkeypatch):
     tui.add_profile("work")
+    monkeypatch.setattr(rc_mode, "refusal", lambda **kw: None)
     seen = {}
     monkeypatch.setattr(tui, "rc_turn_on",
                         lambda name, folder, **kw: seen.update(folder=folder) or True)
@@ -465,6 +473,7 @@ def test_toggle_flow_on_takes_a_folder(tui, monkeypatch):
 
 def test_toggle_flow_off_confirms(tui, monkeypatch):
     tui.add_profile("work")
+    monkeypatch.setattr(rc_mode, "refusal", lambda **kw: None)
     mark(tui, "work")
     calls = []
     monkeypatch.setattr(tui, "rc_turn_off", lambda name, **kw: calls.append(name) or True)
@@ -706,3 +715,150 @@ def test_rc_off_skips_the_full_refresh(tui, monkeypatch):
     forbid_full_refresh(monkeypatch)
 
     assert rc(tui, "off", "work") == 0
+
+
+# --- review of PR #9: trust is recorded without losing the pool's config -------------------
+
+def read_json(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+
+
+def pool_config(tui):
+    return os.path.join(sharing.pool_dir(tui.PROFILES_DIR), "claude.shared.json")
+
+
+def test_rc_on_keeps_the_pools_settings_for_the_folder(tui, tmp_path):
+    """A stale copy of the profile must not replace what the pool knows about
+    the folder (allowed tools, MCP servers) with a bare trust entry."""
+    folder = str(tmp_path / "project")
+    os.mkdir(folder)
+    tui.add_profile("work", share=True)
+    login(tui, "work")
+    other = {"allowedTools": ["Read"]}
+    stale = {"projects": {"/other": other}}
+    work = os.path.join(tui.PROFILES_DIR, "work")
+    write_json(os.path.join(work, "claude.json"), stale)
+    write_json(os.path.join(work, "claude.baseline.json"), stale)
+    write_json(pool_config(tui), {"projects": {
+        "/other": other, folder: {"allowedTools": ["Bash"], "mcpServers": {"x": {}}}}})
+
+    assert rc(tui, "on", "work", "--dir", folder, "--trust") == 0
+    sharing.split_claude_json(tui.PROFILES_DIR, "work")   # what the service does on exit
+
+    projects = read_json(pool_config(tui))["projects"]
+    assert projects[folder] == {"allowedTools": ["Bash"], "mcpServers": {"x": {}},
+                                "hasTrustDialogAccepted": True}
+    assert projects["/other"] == other
+
+
+def test_rc_on_without_a_baseline_keeps_the_pools_other_projects(tui, tmp_path):
+    folder = str(tmp_path / "project")
+    os.mkdir(folder)
+    tui.add_profile("work", share=True)
+    login(tui, "work")
+    work = os.path.join(tui.PROFILES_DIR, "work")
+    for name in ("claude.json", "claude.baseline.json"):
+        if os.path.exists(os.path.join(work, name)):
+            os.remove(os.path.join(work, name))
+    write_json(pool_config(tui), {"projects": {"/other": {"allowedTools": ["Read"]}}})
+
+    assert rc(tui, "on", "work", "--dir", folder, "--trust") == 0
+    sharing.split_claude_json(tui.PROFILES_DIR, "work")
+
+    projects = read_json(pool_config(tui))["projects"]
+    assert "/other" in projects
+    assert projects[folder]["hasTrustDialogAccepted"] is True
+
+
+def test_rc_on_keeps_a_real_claude_json_the_profile_has(tui, tmp_path):
+    """Claude Code may have written <profile>/.claude.json before tmp mode
+    linked it: that file holds the login and must not be archived."""
+    folder = str(tmp_path / "project")
+    os.mkdir(folder)
+    tui.add_profile("work")
+    login(tui, "work")
+    work = os.path.join(tui.PROFILES_DIR, "work")
+    if os.path.lexists(os.path.join(work, ".claude.json")):
+        os.remove(os.path.join(work, ".claude.json"))
+    if os.path.exists(os.path.join(work, "claude.json")):
+        os.remove(os.path.join(work, "claude.json"))
+    write_json(os.path.join(work, ".claude.json"), {"oauthAccount": {"emailAddress": "a@b"}})
+
+    assert rc(tui, "on", "work", "--dir", folder, "--trust") == 0
+    tui.prepare_tmp("work")   # what the service does on start
+
+    data = read_json(os.path.join(work, "claude.json"))
+    assert data["oauthAccount"] == {"emailAddress": "a@b"}
+    assert data["projects"][folder]["hasTrustDialogAccepted"] is True
+
+
+# --- review of PR #9: folder names that would break the unit file --------------------------
+
+@pytest.mark.parametrize("name", ["a\nExecStartPre=true", "a\rb", "ends\\"])
+def test_rc_on_refuses_a_folder_that_breaks_the_unit_file(tui, tmp_path, capsys, name):
+    folder = tmp_path / name
+    folder.mkdir()
+    tui.add_profile("work")
+    trust(tui, "work", str(folder))
+
+    assert rc(tui, "on", "work", "--dir", str(folder)) == 1
+
+    assert "cannot be used" in capsys.readouterr().err
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == []
+
+
+# --- review of PR #9: claude survives its own updates --------------------------------------
+
+def test_rc_on_records_the_claude_link_not_the_version_it_points_to(tui, tmp_path):
+    version = tmp_path / "versions" / "2.1.0"
+    version.parent.mkdir()
+    version.write_text("")
+    link = tmp_path / "bin" / "claude"
+    link.parent.mkdir()
+    link.symlink_to(version)
+    tui.add_profile("work")
+    trust(tui, "work", str(tmp_path))
+
+    assert rc(tui, "on", "work", "--dir", str(tmp_path), which=lambda _: str(link)) == 0
+
+    with open(rc_mode.dropin_path(tui.UNIT_DIR, "work"), encoding="utf-8") as handle:
+        assert f'{rc_mode.CLAUDE_ENV}={link}"' in handle.read()
+
+
+def test_rc_run_falls_back_to_path_when_the_recorded_claude_is_gone(tui, monkeypatch):
+    tui.add_profile("work")
+    monkeypatch.setenv(rc_mode.CLAUDE_ENV, "/nonexistent/versions/2.1.0")
+    monkeypatch.setattr(tui.shutil, "which", lambda name: "/usr/local/bin/claude")
+    seen = {}
+
+    tui.rc_run("work", execve=lambda path, argv, env: seen.update(path=path))
+
+    assert seen["path"] == "/usr/local/bin/claude"
+
+
+# --- review of PR #9: rc off only says "off" when it is ------------------------------------
+
+def test_rc_off_says_so_when_systemctl_fails(tui, capsys):
+    tui.add_profile("work")
+    mark(tui, "work")
+
+    class Failing(FakeRun):
+        def __call__(self, argv, **kwargs):
+            result = super().__call__(argv, **kwargs)
+            if "disable" in argv:
+                result.returncode = 1
+                result.stderr = "Failed to connect to bus"
+            return result
+
+    assert rc(tui, "off", "work", run=Failing(SYSTEMD)) == 1
+
+    out = capsys.readouterr()
+    assert "is off" not in out.out
+    assert "Failed to connect to bus" in out.err
+    assert rc_mode.marked_profiles(tui.UNIT_DIR) == ["work"], "still listed, so it can be retried"

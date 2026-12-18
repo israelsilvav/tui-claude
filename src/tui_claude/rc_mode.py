@@ -75,8 +75,27 @@ WantedBy=default.target
 """
 
 
+_LINE_BREAKS = ("\n", "\r", "\0")
+
+
+def folder_problem(workdir):
+    """Why `workdir` cannot go in a unit file, or None.
+
+    Unit files are read line by line even inside quotes, so a line break in a
+    folder name would add directives of its own, and a trailing backslash
+    would join WorkingDirectory= with the next line.
+    """
+    if any(char in workdir for char in _LINE_BREAKS):
+        return "its name has a line break"
+    if workdir.endswith("\\"):
+        return "its name ends with a backslash"
+    return None
+
+
 def _quote(value):
     """A double-quoted argument for an Exec line: \\, " and % escaped."""
+    if any(char in value for char in _LINE_BREAKS):
+        raise ValueError(f"a line break cannot go in a unit file: {value!r}")
     escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
     return f'"{escaped}"'
 
@@ -95,6 +114,9 @@ def dropin_text(profile, workdir, claude_bin, python, old_systemd=False, path=No
     `path` is the PATH sessions get. Without it they would get systemd's
     minimal one, and tools installed under the user's home would be missing.
     """
+    problem = folder_problem(workdir)
+    if problem:
+        raise ValueError(f"{workdir!r} cannot be used: {problem}")
     helper = f"{_exec_path(python)} -P -m tui_claude.main"
     lines = [
         "# Written by tui-claude. Remove with: tui-claude rc off PROFILE",
@@ -206,16 +228,53 @@ def trusted_anywhere(profiles_dir, profile, workdir):
     return False
 
 
-def grant_trust(profile_dir, workdir):
-    """Record in the profile that Claude Code may work in `workdir`, as its
-    own trust question would. Only for a folder the user approved."""
-    path = os.path.join(profile_dir, "claude.json")
-    data = sharing.load_json(path)
-    entry = data.setdefault("projects", {}).setdefault(workdir, {})
+def _accept(data, workdir):
+    """Mark `workdir` trusted in a claude.json dict. Returns whether it changed."""
+    projects = data.get("projects")
+    if not isinstance(projects, dict):
+        projects = data["projects"] = {}
+    entry = projects.get(workdir)
+    if not isinstance(entry, dict):
+        entry = projects[workdir] = {}
     if entry.get("hasTrustDialogAccepted") is True:
-        return
+        return False
     entry["hasTrustDialogAccepted"] = True
-    sharing.save_json(path, data)
+    return True
+
+
+def _accept_in(path, workdir):
+    data = sharing.load_json(path)
+    if _accept(data, workdir):
+        sharing.save_json(path, data)
+
+
+def grant_trust(profiles_dir, profile, workdir):
+    """Record in the profile that Claude Code may work in `workdir`, as its
+    own trust question would. Only for a folder the user approved.
+
+    Call it on a prepared profile (main.prepare_tmp): it adds one key and
+    keeps everything else. For a profile in the shared pool the key goes
+    into the pool too, under its lock, and into the baseline, so the next
+    split sees no change to push: a stale copy of the folder's entry must
+    not replace the pool's (allowed tools, MCP servers).
+    """
+    profile_dir = os.path.join(profiles_dir, profile)
+    if sharing.is_shared(profiles_dir, profile):
+        # Without a baseline the next split pushes claude.json whole, and a
+        # claude.json holding little more than this key would wipe the pool's.
+        # A profile in use is not rebuilt on prepare, so make sure here.
+        if not os.path.exists(os.path.join(profile_dir, "claude.json")):
+            sharing.rebuild_claude_json(profiles_dir, profile)
+        elif not os.path.exists(os.path.join(profile_dir, "claude.baseline.json")):
+            sharing.adopt_claude_json(profiles_dir, profile)
+        shared =os.path.join(sharing.pool_dir(profiles_dir), "claude.shared.json")
+        with sharing.pool_lock(profiles_dir):
+            if os.path.exists(shared):
+                _accept_in(shared, workdir)
+        baseline = os.path.join(profile_dir, "claude.baseline.json")
+        if os.path.exists(baseline):
+            _accept_in(baseline, workdir)
+    _accept_in(os.path.join(profile_dir, "claude.json"), workdir)
 
 
 SESSIONS_SCOPE = "user:sessions:claude_code"
@@ -244,7 +303,11 @@ def login_problem(profile_dir, now=time.time):
 
 
 def _out(run, argv):
-    result = run(argv, capture_output=True, text=True, check=False)
+    """What a command printed, or "" when it is missing or cannot run."""
+    try:
+        result = run(argv, capture_output=True, text=True, errors="replace", check=False)
+    except OSError:
+        return ""
     return result.stdout or ""
 
 
@@ -298,7 +361,9 @@ def enable(unit_dir, profile, workdir, claude_bin, python,
     if result.returncode != 0:
         if dropin == "new":
             # Not started, so not marked either: undo what this call added.
-            disable(unit_dir, profile, run=run, systemctl=systemctl)
+            run([systemctl, "--user", "disable", "--now", unit_name(profile)],
+                check=False, capture_output=True)
+            _forget(unit_dir, profile, run, systemctl)
         raise ServiceError((result.stderr or "").strip()
                            or f"systemctl exited with {result.returncode}")
     if dropin == "changed":
@@ -307,16 +372,27 @@ def enable(unit_dir, profile, workdir, claude_bin, python,
         run([systemctl, "--user", "restart", "--no-block", unit_name(profile)], check=False)
 
 
-def disable(unit_dir, profile, run=subprocess.run, systemctl="systemctl"):
-    """Stop the service and forget it. The shared template stays."""
-    run([systemctl, "--user", "disable", "--now", unit_name(profile)],
-        check=False, capture_output=True)
+def _forget(unit_dir, profile, run, systemctl):
     path = dropin_path(unit_dir, profile)
     with contextlib.suppress(FileNotFoundError):
         os.remove(path)
     with contextlib.suppress(OSError):
         os.rmdir(os.path.dirname(path))
     run([systemctl, "--user", "daemon-reload"], check=False)
+
+
+def disable(unit_dir, profile, run=subprocess.run, systemctl="systemctl"):
+    """Stop the service and forget it. The shared template stays.
+
+    When systemctl refuses, the drop-in stays: the service may still be
+    running, and without it `rc status` and `rc off` would lose track of it.
+    """
+    result = run([systemctl, "--user", "disable", "--now", unit_name(profile)],
+                 check=False, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise ServiceError((result.stderr or "").strip()
+                           or f"systemctl exited with {result.returncode}")
+    _forget(unit_dir, profile, run, systemctl)
 
 
 def logs(profile, lines=50, run=subprocess.run):

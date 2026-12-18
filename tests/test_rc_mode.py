@@ -363,3 +363,64 @@ def test_restart_does_not_wait_for_the_old_process(tmp_path):
 
 def test_template_caps_how_long_a_stop_waits():
     assert parse(rc_mode.template_text())["Service"]["TimeoutStopSec"] == "15s"
+
+
+# --- review of PR #9 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("workdir", ["/a\nExecStartPre=/bin/true", "/a\rb", "/a\0b", "/ends\\"])
+def test_dropin_refuses_a_folder_that_breaks_the_unit_file(workdir):
+    with pytest.raises(ValueError):
+        rc_mode.dropin_text("work", workdir, "/c", "/p")
+
+
+def test_dropin_refuses_a_line_break_in_any_quoted_value():
+    with pytest.raises(ValueError):
+        rc_mode.dropin_text("work", "/w", "/c", "/p", path="/bin\nExecStartPre=/bin/true")
+
+
+def test_disable_keeps_the_dropin_when_systemctl_fails(tmp_path):
+    run = FakeRun(NEW)
+    enable(str(tmp_path), run)
+
+    class Failing(FakeRun):
+        def __call__(self, argv, **kwargs):
+            result = super().__call__(argv, **kwargs)
+            if "disable" in argv:
+                result.returncode = 1
+                result.stderr = "Failed to connect to bus"
+            return result
+
+    with pytest.raises(rc_mode.ServiceError, match="Failed to connect to bus"):
+        rc_mode.disable(str(tmp_path), "work", run=Failing(NEW))
+
+    assert rc_mode.marked_profiles(str(tmp_path)) == ["work"]
+
+
+def test_failed_enable_still_removes_its_new_dropin_when_disable_fails_too(tmp_path):
+    class Failing(FakeRun):
+        def __call__(self, argv, **kwargs):
+            result = super().__call__(argv, **kwargs)
+            if "enable" in argv or "disable" in argv:
+                result.returncode = 1
+                result.stderr = "Failed to connect to bus"
+            return result
+
+    with pytest.raises(rc_mode.ServiceError):
+        enable(str(tmp_path), Failing(NEW))
+
+    assert rc_mode.marked_profiles(str(tmp_path)) == []
+
+
+def test_output_with_invalid_utf8_does_not_raise():
+    import sys
+    out = rc_mode._out(subprocess.run,
+                       [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff ok')"])
+    assert "ok" in out
+
+
+def test_missing_command_reads_as_no_output():
+    def missing(argv, **kwargs):
+        raise FileNotFoundError(argv[0])
+
+    assert rc_mode.linger_enabled(run=missing) is False
+    assert rc_mode.logs("work", run=missing) == ""

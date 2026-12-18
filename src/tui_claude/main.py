@@ -645,7 +645,7 @@ def rc_toggle_flow(selected, ask=input, say=print, run=subprocess.run):
         answer = ask(f"Turn off Remote Control for '{selected}'? [y/N]: ")
         if answer.strip().lower() != "y":
             return False
-        changed = rc_turn_off(selected, run=run, say=say)
+        changed = bool(rc_turn_off(selected, run=run, say=say, fail=say))
     else:
         say("Keeps `claude remote-control` running for this profile, started at login\n"
             "and restarted when it stops. Sessions opened from claude.ai or the app\n"
@@ -1109,10 +1109,13 @@ def rc_run(name, execve=os.execve):
     prepare_tmp(name)
     # Rebuilding the profile from the pool can drop the trust `rc on` recorded
     # for this folder; the drop-in that started us is that approval.
-    rc_mode.grant_trust(os.path.join(PROFILES_DIR, name), os.getcwd())
+    rc_mode.grant_trust(PROFILES_DIR, name, os.getcwd())
     tmp_mode.register_pin(PROFILES_DIR, name, kind="rc")
     rc_mode.record_start(PROFILES_DIR, name)
-    claude = os.environ.get(rc_mode.CLAUDE_ENV) or shutil.which("claude") or "claude"
+    claude = os.environ.get(rc_mode.CLAUDE_ENV)
+    if not (claude and os.access(claude, os.X_OK)):
+        # Gone since `rc on` (an update removed it, say): use the one in PATH.
+        claude = shutil.which("claude") or "claude"
     env = tmp_mode.config_env(os.path.join(PROFILES_DIR, name), name)
     env.pop(rc_mode.CLAUDE_ENV, None)
     sys.stdout.flush()
@@ -1528,6 +1531,14 @@ def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, 
              "never saves trust for it, so it would stop at once. Pick a project "
              f"folder instead, e.g.: tui-claude rc on {shlex.quote(name)} --dir ~/projects")
         return False
+    problem = rc_mode.folder_problem(folder)
+    if problem:
+        fail(f"Folder {folder!r} cannot be used for Remote Control: {problem}.")
+        return False
+    # Bring the profile up to date first, as the service will: trust written
+    # into a copy that is about to be rebuilt or adopted would be lost, or
+    # would overwrite what the pool knows about the folder.
+    prepare_tmp(name)
     if not rc_mode.trusted_anywhere(PROFILES_DIR, name, folder):
         question = (f"Trust {_home_short(folder)} for '{name}'? Sessions opened remotely "
                     "can read, change and run files in it. [y/N]: ")
@@ -1537,7 +1548,7 @@ def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, 
                  f"asked, or add --trust:\n  tui-claude rc on {shlex.quote(name)} "
                  f"--dir {shlex.quote(folder)}")
             return False
-    rc_mode.grant_trust(profile_dir, folder)
+    rc_mode.grant_trust(PROFILES_DIR, name, folder)
     problem = rc_mode.login_problem(profile_dir)
     if problem and ask and _yes(ask(f"'{name}': {problem} Log in now? [Y/n]: "), default=True):
         rc_login(name, run=run)
@@ -1550,7 +1561,9 @@ def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, 
         fail("Could not find 'claude' in PATH.")
         return False
     try:
-        rc_mode.enable(UNIT_DIR, name, folder, os.path.realpath(claude), sys.executable,
+        # The path as found, not where it points: the native installer's
+        # `claude` is a link it moves to each new version, removing old ones.
+        rc_mode.enable(UNIT_DIR, name, folder, os.path.abspath(claude), sys.executable,
                        run=run, systemctl=SYSTEMCTL, path=os.environ.get("PATH"))
     except rc_mode.ServiceError as exc:
         fail(f"Could not start Remote Control for '{name}': {exc}")
@@ -1562,11 +1575,17 @@ def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, 
     return True
 
 
-def rc_turn_off(name, run=subprocess.run, say=print):
+def rc_turn_off(name, run=subprocess.run, say=print, fail=_err):
+    """Returns True when it turned off, False when it was not on, None when
+    systemctl failed (the service may still be running)."""
     if name not in rc_mode.marked_profiles(UNIT_DIR):
         say(f"Remote Control for '{name}' is not on.")
         return False
-    rc_mode.disable(UNIT_DIR, name, run=run, systemctl=SYSTEMCTL)
+    try:
+        rc_mode.disable(UNIT_DIR, name, run=run, systemctl=SYSTEMCTL)
+    except rc_mode.ServiceError as exc:
+        fail(f"Could not stop Remote Control for '{name}': {exc}")
+        return None
     say(f"Remote Control for '{name}' is off.")
     return True
 
@@ -1654,9 +1673,8 @@ def run_rc(args, run=subprocess.run, which=shutil.which, ask=_ASK_IF_TERMINAL):
                 _err(f"Profile '{missing[0]}' does not exist.")
                 return 1
         if sub == "off":
-            for name in names:
-                rc_turn_off(name, run=run)
-            return 0
+            results = [rc_turn_off(name, run=run) for name in names]
+            return 1 if None in results else 0
         folder = options.get("--dir", os.getcwd())
         failed = [name for name in names
                   if not rc_turn_on(name, folder, run=run, which=which, ask=ask,
