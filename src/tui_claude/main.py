@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import contextlib
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.styles import Style
 
-from . import proxy, sharing, tmp_mode
+from . import proxy, rc_mode, sharing, tmp_mode
 from .links import IS_WINDOWS, is_link, link_dir, read_link, remove_link
 
 TEST_DIR = os.environ.get("TUI_CLAUDE_TEST_DIR")
@@ -21,10 +22,16 @@ if TEST_DIR:
     PROFILES_DIR = os.path.join(TEST_DIR, "claude-profiles")
     CLAUDE_DIR = os.path.join(TEST_DIR, "claude")
     CLAUDE_JSON = os.path.join(TEST_DIR, "claude.json")
+    UNIT_DIR = os.path.join(TEST_DIR, "systemd-user")
 else:
     PROFILES_DIR = os.path.expanduser("~/.claude-profiles")
     CLAUDE_DIR = os.path.expanduser("~/.claude")
     CLAUDE_JSON = os.path.expanduser("~/.claude.json")
+    UNIT_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                            "systemd", "user")
+
+# Overridable so a sandbox can stand in a fake systemctl.
+SYSTEMCTL = os.environ.get("TUI_CLAUDE_SYSTEMCTL") or "systemctl"
 
 # On Windows ~/.claude.json stays a real file and is copied in and out of the
 # profile on every switch. A file link there would not survive: Claude Code
@@ -44,8 +51,9 @@ state = {
     "pool": None,        # summary of the shared pool, or None if there is none
     "pins": {},          # profile name -> terminals pinned with `tui-claude tmp`
     "tmp_mode": False,   # True when started as `tui-claude tmp`
-    "proxy_mode": False, # True when picking a profile for `tui-claude proxy`
+    "pick_mode": None,   # "proxy" or "rc" while picking a profile for a command
     "proxies": {"server": None, "client": None},
+    "rc": {},            # profile kept connected -> running|waiting|failing|stopped
 }
 
 USAGE = """\
@@ -57,7 +65,14 @@ usage: tui-claude            manage profiles; Enter switches the global profile
        tui-claude proxy status                 show running proxy server/client
        tui-claude proxy stop [server|client]   stop proxy daemon(s) and restore profile
        tui-claude proxy logs [server|client]   show daemon log output
-       tui-claude proxy --help                 detailed proxy options"""
+       tui-claude proxy --help                 detailed proxy options
+       tui-claude rc on [NAME] [--dir FOLDER]  keep NAME's Remote Control connected
+       tui-claude rc off [NAME]                stop keeping it connected
+       tui-claude rc status                    state of every profile kept connected
+       tui-claude rc --help                    detailed Remote Control options"""
+
+# One column each, so the widest status cell ("  inactive ◆9 ▲") is 15.
+RC_MARKS = {"running": "▲", "waiting": "↻", "failing": "✕", "stopped": "·"}
 
 UNMANAGED = ("~/.claude has not been migrated yet. Close every "
              "Claude Code session and restart tui-claude.")
@@ -234,6 +249,10 @@ def refresh_profiles():
     tmp_mode.clean_dead_pins(PROFILES_DIR)
     state["pins"] = tmp_mode.live_pins(PROFILES_DIR)
     state["proxies"] = proxy.active_proxies(PROFILES_DIR)
+    state["rc"] = {}
+    if rc_mode.refusal(systemctl=SYSTEMCTL) is None:
+        for name in rc_mode.marked_profiles(UNIT_DIR):
+            state["rc"][name] = rc_mode.status(PROFILES_DIR, name, systemctl=SYSTEMCTL)["state"]
 
     state["sharing"] = {name: sharing.is_shared(PROFILES_DIR, name)
                         for name in state["profiles"]}
@@ -248,14 +267,38 @@ def refresh_profiles():
     elif state["selected_index"] >= len(state["profiles"]):
         state["selected_index"] = len(state["profiles"]) - 1
 
+def refresh_basics():
+    """What `rc` and a Remote Control service need: profile names, the active
+    profile and live pins. Unlike refresh_profiles, no migration, no repair
+    and no walk of the pool, which can take half a minute on a large one."""
+    state["profiles"] = sorted(
+        name for name in (os.listdir(PROFILES_DIR) if os.path.isdir(PROFILES_DIR) else [])
+        if not name.startswith("_") and os.path.isdir(os.path.join(PROFILES_DIR, name)))
+    tmp_mode.clean_dead_pins(PROFILES_DIR)
+    state["pins"] = tmp_mode.live_pins(PROFILES_DIR)
+    state["active_profile"] = linked_profile()
+
+
 def refuse_pinned(name):
-    """A profile open in a pinned terminal must not move under it: its
-    CLAUDE_CONFIG_DIR would point at a path that no longer exists."""
-    count = tmp_mode.live_pins(PROFILES_DIR).get(name, 0)
-    if not count:
+    """A profile in use by a pinned terminal, the proxy or a Remote Control
+    service must not move under it: its CLAUDE_CONFIG_DIR would point at a
+    path that no longer exists. A profile marked to stay connected is refused
+    too, even between restarts, when nothing holds a pin."""
+    kinds = tmp_mode.live_pin_kinds(PROFILES_DIR).get(name, {})
+    marked = name in rc_mode.marked_profiles(UNIT_DIR)
+    if not kinds and not marked:
         return False
-    state["message"] = (f"Profile '{name}' is in use by {count} terminal(s) (tmp). "
-                        "Type 'exit' in them first.")
+    users, hints = [], []
+    if kinds.get("tmp"):
+        users.append(f"{kinds['tmp']} terminal(s) (tmp)")
+        hints.append("Type 'exit' in them first.")
+    if kinds.get("proxy"):
+        users.append("the proxy")
+        hints.append("Run 'tui-claude proxy stop' first.")
+    if kinds.get("rc") or marked:
+        users.append("Remote Control")
+        hints.append("Press [O] to turn it off first.")
+    state["message"] = f"Profile '{name}' is in use by {' and '.join(users)}. {' '.join(hints)}"
     state["message_style"] = "error"
     return True
 
@@ -480,7 +523,7 @@ def do_switch(event):
         return
     if state["profiles"]:
         selected = state["profiles"][state["selected_index"]]
-        if state["tmp_mode"] or state["proxy_mode"]:
+        if state["tmp_mode"] or state["pick_mode"]:
             event.app.exit(result=selected)   # caller acts on it once the screen is gone
             return
         switch_profile(selected)
@@ -587,6 +630,42 @@ def _run_profile_flow(event, flow):
 
     import asyncio
     asyncio.create_task(run_flow())
+
+
+def rc_toggle_flow(selected, ask=input, say=print, run=subprocess.run):
+    """[O]: keep `selected`'s Remote Control connected, or stop doing so.
+    Returns True if it changed anything."""
+    refusal = rc_mode.refusal(systemctl=SYSTEMCTL)
+    if refusal:
+        state["message"] = refusal
+        state["message_style"] = "error"
+        return False
+    say(f"=== REMOTE CONTROL: {selected} ===\n")
+    if selected in rc_mode.marked_profiles(UNIT_DIR):
+        answer = ask(f"Turn off Remote Control for '{selected}'? [y/N]: ")
+        if answer.strip().lower() != "y":
+            return False
+        changed = bool(rc_turn_off(selected, run=run, say=say, fail=say))
+    else:
+        say("Keeps `claude remote-control` running for this profile, started at login\n"
+            "and restarted when it stops. Sessions opened from claude.ai or the app\n"
+            "start in the folder below.\n")
+        here = os.getcwd()
+        folder = ask(f"Folder for Remote Control sessions [{_home_short(here)}]: ").strip()
+        changed = rc_turn_on(selected, folder or here, run=run, say=say, fail=say, ask=ask)
+    if changed:
+        state["message"] = f"Remote Control for '{selected}' is {'on' if selected in rc_mode.marked_profiles(UNIT_DIR) else 'off'}."
+        state["message_style"] = "success"
+    return changed
+
+
+@kb.add("o")
+def do_toggle_rc(event):
+    def flow(selected):
+        rc_toggle_flow(selected)
+        print("Press Enter to return to the TUI...")
+        input()
+    _run_profile_flow(event, flow)
 
 
 @kb.add("n")
@@ -828,8 +907,9 @@ def get_screen_text():
     tokens.append(("", f" Login command: {state['login_command']}\n"))
     if state["tmp_mode"]:
         tokens.append(("class:info", " Mode: this terminal only\n"))
-    if state["proxy_mode"]:
-        tokens.append(("class:info", " Mode: select profile for proxy\n"))
+    if state["pick_mode"]:
+        what = "Remote Control" if state["pick_mode"] == "rc" else state["pick_mode"]
+        tokens.append(("class:info", f" Mode: select profile for {what}\n"))
     pinned_here = os.environ.get(tmp_mode.PROFILE_ENV)
     if pinned_here:
         tokens.append(("", " This terminal: "))
@@ -843,17 +923,21 @@ def get_screen_text():
         cli = proxies["client"]
         tokens.append(("", " Proxy client: "))
         tokens.append(("class:shared", f"● {cli['profile']} (http://{cli['host']}:{cli['port']} -> {cli['upstream']})\n"))
+    if state["rc"]:
+        tokens.append(("", " Remote Control: "))
+        tokens.append(("class:shared", "  ".join(
+            f"{RC_MARKS[st]} {name}" for name, st in sorted(state["rc"].items())) + "\n"))
     tokens.append(("", "\n"))
 
     # Profile List Table
-    tokens.append(("class:border", " ┌──────────────────────────────┬───────────────┬──────────────┐\n"))
-    tokens.append(("class:border", " │ Profile Name                 │ Status        │ Data         │\n"))
-    tokens.append(("class:border", " ├──────────────────────────────┼───────────────┼──────────────┤\n"))
+    tokens.append(("class:border", " ┌────────────────────────────┬─────────────────┬──────────────┐\n"))
+    tokens.append(("class:border", " │ Profile Name               │ Status          │ Data         │\n"))
+    tokens.append(("class:border", " ├────────────────────────────┼─────────────────┼──────────────┤\n"))
 
     if not state["profiles"]:
         tokens.append(("class:border", " │ "))
-        tokens.append(("class:error", "No profiles found.           "))
-        tokens.append(("class:border", " │               │              │\n"))
+        tokens.append(("class:error", f"{'No profiles found.':<26}"))
+        tokens.append(("class:border", " │                 │              │\n"))
     else:
         for idx, name in enumerate(state["profiles"]):
             is_selected = (idx == state["selected_index"])
@@ -879,21 +963,23 @@ def get_screen_text():
             status_text = "● ACTIVE" if is_active else "  inactive"
             pins = state["pins"].get(name, 0)
             if pins:
-                status_text += f" ◆{min(pins, 9)}"   # 13 columns at most
+                status_text += f" ◆{min(pins, 9)}"
+            if name in state["rc"]:
+                status_text += f" {RC_MARKS[state['rc'][name]]}"   # 15 columns at most
             is_sharing = state["sharing"].get(name, False)
             data_text = "⇄ shared" if is_sharing else "⊘ isolated"
             data_style = row_style if is_selected else (
                 "class:shared" if is_sharing else "class:inactive")
 
             tokens.append(("class:border", " │ "))
-            tokens.append((row_style, f"{name:<28}"))
+            tokens.append((row_style, f"{name:<26}"))
             tokens.append(("class:border", " │ "))
-            tokens.append((status_style, f"{status_text:<13}"))
+            tokens.append((status_style, f"{status_text:<15}"))
             tokens.append(("class:border", " │ "))
             tokens.append((data_style, f"{data_text:<12}"))
             tokens.append(("class:border", " │\n"))
 
-    tokens.append(("class:border", " └──────────────────────────────┴───────────────┴──────────────┘\n"))
+    tokens.append(("class:border", " └────────────────────────────┴─────────────────┴──────────────┘\n"))
 
     if state["pool"]:
         shared_count = sum(1 for v in state["sharing"].values() if v)
@@ -912,7 +998,7 @@ def get_screen_text():
     # Help / Footer
     enter_desc = (
         " Use Here  " if state["tmp_mode"] else
-        " Select Profile  " if state["proxy_mode"] else
+        " Select Profile  " if state["pick_mode"] else
         " Switch Profile  "
     )
     tokens.append(("class:help-key", " [Enter]"))
@@ -927,6 +1013,8 @@ def get_screen_text():
     tokens.append(("class:help-desc", " Login  "))
     tokens.append(("class:help-key", " [S]"))
     tokens.append(("class:help-desc", " Share Data  "))
+    tokens.append(("class:help-key", " [O]"))
+    tokens.append(("class:help-desc", " Always On  "))
     tokens.append(("class:help-key", " [C]"))
     tokens.append(("class:help-desc", " Set Command  "))
     tokens.append(("class:help-key", " [Q]"))
@@ -1009,6 +1097,53 @@ def run_tmp(name=None):
     return 0
 
 
+# Remote Control services: what systemd runs for a profile kept connected
+
+def rc_run(name, execve=os.execve):
+    """`_rc-run`, the service's ExecStart: prepare `name` like tmp mode, pin
+    it to this process, then exec Remote Control (exec keeps the pid)."""
+    refresh_basics()
+    if name not in state["profiles"]:
+        print(f"Profile '{name}' does not exist.", file=sys.stderr)
+        return 1
+    prepare_tmp(name)
+    # Rebuilding the profile from the pool can drop the trust `rc on` recorded
+    # for this folder; the drop-in that started us is that approval.
+    rc_mode.grant_trust(PROFILES_DIR, name, os.getcwd())
+    tmp_mode.register_pin(PROFILES_DIR, name, kind="rc")
+    rc_mode.record_start(PROFILES_DIR, name)
+    claude = os.environ.get(rc_mode.CLAUDE_ENV)
+    if not (claude and os.access(claude, os.X_OK)):
+        # Gone since `rc on` (an update removed it, say): use the one in PATH.
+        claude = shutil.which("claude") or "claude"
+    env = tmp_mode.config_env(os.path.join(PROFILES_DIR, name), name)
+    env.pop(rc_mode.CLAUDE_ENV, None)
+    sys.stdout.flush()
+    tmp_mode.restore_signals()
+    execve(claude, [claude, "remote-control", "--name", name], env)
+    return 0
+
+
+def rc_exit(name, result=None, run=subprocess.run, which=shutil.which):
+    """`_rc-exit`, the service's ExecStopPost: hand the profile's config back
+    to the pool, drop the dead pin, and say so when it keeps failing."""
+    result = os.environ.get("SERVICE_RESULT", "") if result is None else result
+    try:
+        if (os.path.isdir(os.path.join(PROFILES_DIR, name))
+                and sharing.is_shared(PROFILES_DIR, name)):
+            sharing.split_claude_json(PROFILES_DIR, name)
+    except Exception as exc:
+        print(f"tui-claude: could not return '{name}' settings to the pool: {exc}",
+              file=sys.stderr)
+    tmp_mode.clean_dead_pins(PROFILES_DIR)
+    if rc_mode.record_exit(PROFILES_DIR, name, result) and which("notify-send"):
+        run(["notify-send", "--app-name=tui-claude",
+             f"Remote Control for '{name}' keeps failing",
+             "It will retry on its own. See why with: tui-claude rc status"],
+            check=False)
+    return 0
+
+
 def tmp_exit(name, pid):
     """`_tmp-exit`: run by a pinned terminal's sh after its shell exits."""
     try:
@@ -1041,18 +1176,18 @@ def run_tui():
     return app.run()
 
 
-def pick_profile_for_proxy(explicit_name=None):
-    """Resolve `explicit_name` or open the TUI picker for proxy commands."""
+def pick_profile(explicit_name=None, mode="proxy"):
+    """Resolve `explicit_name` or open the TUI picker for a command (`mode`)."""
     refresh_profiles()
     if os.path.lexists(CLAUDE_DIR) and not is_link(CLAUDE_DIR):
         print(UNMANAGED, file=sys.stderr)
         return None, 1
     if explicit_name is None:
-        state["proxy_mode"] = True
+        state["pick_mode"] = mode
         try:
             picked = run_tui()
         finally:
-            state["proxy_mode"] = False
+            state["pick_mode"] = None
         if picked is None:
             return None, 0
         refresh_profiles()
@@ -1061,6 +1196,10 @@ def pick_profile_for_proxy(explicit_name=None):
         print(f"Profile '{explicit_name}' does not exist.", file=sys.stderr)
         return None, 1
     return explicit_name, 0
+
+
+def pick_profile_for_proxy(explicit_name=None):
+    return pick_profile(explicit_name, mode="proxy")
 
 
 def _run_proxy_server_cli(args):
@@ -1337,6 +1476,214 @@ def run_proxy(args):
     return 2
 
 
+RC_USAGE = """\
+usage: tui-claude rc on  [PROFILE...] [--dir FOLDER] [--trust]
+                                                    keep each PROFILE's Remote Control connected
+       tui-claude rc off [PROFILE...]               stop it and stop starting it
+       tui-claude rc status                         state of every profile kept connected
+       tui-claude rc logs [PROFILE] [--lines N]     recent output of its service
+
+Runs `claude remote-control` for the profile as a systemd user service: it
+starts when you log in (at boot too, with `loginctl enable-linger`) and is
+restarted when it stops, every 30s at first and then up to once an hour.
+Sessions opened from claude.ai or the Claude app start in FOLDER (default:
+the current folder), which Claude Code must already trust in that profile.
+It cannot be your home folder: Claude Code never saves trust for it.
+Without PROFILE, on and off open the profile picker. Linux only."""
+
+
+def _err(message):
+    print(message, file=sys.stderr)
+
+
+def _home_short(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def _yes(answer, default=False):
+    answer = (answer or "").strip().lower()
+    return default if not answer else answer in ("y", "yes")
+
+
+def rc_login(name, run=subprocess.run):
+    """Run the login command for `name` only, like [L] in `tui-claude tmp`."""
+    prepare_tmp(name)
+    run(state["login_command"], shell=True, check=False,
+        env=tmp_mode.config_env(os.path.join(PROFILES_DIR, name), name))
+
+
+def rc_turn_on(name, folder, run=subprocess.run, which=shutil.which, say=print, fail=_err,
+               ask=None, trust=False):
+    """Mark `name` to keep its Remote Control connected. True if it did.
+
+    With `ask` (a terminal to ask on), an untrusted folder or a login that
+    cannot run Remote Control is asked about and fixed here, instead of
+    failing three times in the background. `trust` answers yes to the first.
+    """
+    folder = os.path.abspath(os.path.expanduser(folder))
+    profile_dir = os.path.join(PROFILES_DIR, name)
+    if not os.path.isdir(folder):
+        fail(f"Folder '{folder}' does not exist.")
+        return False
+    if os.path.realpath(folder) == os.path.realpath(os.path.expanduser("~")):
+        fail("Remote Control cannot run in your home folder as a service: Claude Code "
+             "never saves trust for it, so it would stop at once. Pick a project "
+             f"folder instead, e.g.: tui-claude rc on {shlex.quote(name)} --dir ~/projects")
+        return False
+    problem = rc_mode.folder_problem(folder)
+    if problem:
+        fail(f"Folder {folder!r} cannot be used for Remote Control: {problem}.")
+        return False
+    # Bring the profile up to date first, as the service will: trust written
+    # into a copy that is about to be rebuilt or adopted would be lost, or
+    # would overwrite what the pool knows about the folder.
+    prepare_tmp(name)
+    if not rc_mode.trusted_anywhere(PROFILES_DIR, name, folder):
+        question = (f"Trust {_home_short(folder)} for '{name}'? Sessions opened remotely "
+                    "can read, change and run files in it. [y/N]: ")
+        if not (trust or (ask and _yes(ask(question)))):
+            fail(f"Claude Code does not trust {_home_short(folder)} in profile '{name}', and "
+                 "a service cannot answer that question. Run this in a terminal to be "
+                 f"asked, or add --trust:\n  tui-claude rc on {shlex.quote(name)} "
+                 f"--dir {shlex.quote(folder)}")
+            return False
+    rc_mode.grant_trust(PROFILES_DIR, name, folder)
+    problem = rc_mode.login_problem(profile_dir)
+    if problem and ask and _yes(ask(f"'{name}': {problem} Log in now? [Y/n]: "), default=True):
+        rc_login(name, run=run)
+        problem = rc_mode.login_problem(profile_dir)
+    if problem:
+        fail(f"'{name}': {problem} Select it in tui-claude and press [L], then try again.")
+        return False
+    claude = which("claude")
+    if not claude:
+        fail("Could not find 'claude' in PATH.")
+        return False
+    try:
+        # The path as found, not where it points: the native installer's
+        # `claude` is a link it moves to each new version, removing old ones.
+        rc_mode.enable(UNIT_DIR, name, folder, os.path.abspath(claude), sys.executable,
+                       run=run, systemctl=SYSTEMCTL, path=os.environ.get("PATH"))
+    except rc_mode.ServiceError as exc:
+        fail(f"Could not start Remote Control for '{name}': {exc}")
+        return False
+    say(f"Remote Control for '{name}' is on (folder: {_home_short(folder)}).")
+    if not rc_mode.linger_enabled(run=run):
+        say("It starts when you log in. To start it at boot too, run: "
+            "loginctl enable-linger")
+    return True
+
+
+def rc_turn_off(name, run=subprocess.run, say=print, fail=_err):
+    """Returns True when it turned off, False when it was not on, None when
+    systemctl failed (the service may still be running)."""
+    if name not in rc_mode.marked_profiles(UNIT_DIR):
+        say(f"Remote Control for '{name}' is not on.")
+        return False
+    try:
+        rc_mode.disable(UNIT_DIR, name, run=run, systemctl=SYSTEMCTL)
+    except rc_mode.ServiceError as exc:
+        fail(f"Could not stop Remote Control for '{name}': {exc}")
+        return None
+    say(f"Remote Control for '{name}' is off.")
+    return True
+
+
+def rc_status_text(run=subprocess.run):
+    marked = rc_mode.marked_profiles(UNIT_DIR)
+    if not marked:
+        return "No profile is kept connected. Turn one on with: tui-claude rc on PROFILE"
+    lines = []
+    for name in marked:
+        info = rc_mode.status(PROFILES_DIR, name, run=run, systemctl=SYSTEMCTL)
+        folder = _home_short(rc_mode.dropin_workdir(UNIT_DIR, name))
+        lines.append(f"{RC_MARKS[info['state']]} {name:<20} {info['state']:<8} {folder}")
+        if info["last_error"]:
+            lines.append(f"    {info['last_error']}")
+    return "\n".join(lines)
+
+
+_ASK_IF_TERMINAL = object()
+
+
+def run_rc(args, run=subprocess.run, which=shutil.which, ask=_ASK_IF_TERMINAL):
+    """Dispatch `tui-claude rc <subcommand>`. `ask` is how to ask a question
+    (default: input, when there is a terminal); None never asks."""
+    if ask is _ASK_IF_TERMINAL:
+        ask = input if sys.stdin.isatty() else None
+    if not args or args[0] in ("-h", "--help"):
+        print(RC_USAGE)
+        return 0
+    refusal = rc_mode.refusal(which=which, systemctl=SYSTEMCTL)
+    if refusal:
+        _err(refusal)
+        return 1
+    sub, rest = args[0], args[1:]
+    options, positionals = {}, []
+    i = 0
+    while i < len(rest):
+        if rest[i] in ("--dir", "--lines") and i + 1 < len(rest):
+            options[rest[i]] = rest[i + 1]
+            i += 2
+        elif rest[i] == "--trust" and sub == "on":
+            options["--trust"] = True
+            i += 1
+        elif rest[i].startswith("-"):
+            _err(RC_USAGE)
+            return 2
+        else:
+            positionals.append(rest[i])
+            i += 1
+    if len(positionals) > 1 and sub not in ("on", "off"):
+        _err(RC_USAGE)
+        return 2
+    explicit = positionals[0] if positionals else None
+
+    if sub == "status":
+        print(rc_status_text(run=run))
+        return 0
+    if sub == "logs":
+        marked = rc_mode.marked_profiles(UNIT_DIR)
+        name = explicit or (marked[0] if len(marked) == 1 else None)
+        if name is None:
+            _err("Which profile? usage: tui-claude rc logs PROFILE")
+            return 2
+        try:
+            lines = int(options.get("--lines", 50))
+        except ValueError:
+            _err(RC_USAGE)
+            return 2
+        print(rc_mode.logs(name, lines=lines, run=run), end="")
+        return 0
+    if sub in ("on", "off"):
+        names = positionals
+        if not names:
+            name, code = pick_profile(None, mode="rc")
+            if name is None:
+                return code
+            names = [name]
+        else:
+            refresh_basics()
+            if os.path.lexists(CLAUDE_DIR) and not is_link(CLAUDE_DIR):
+                _err(UNMANAGED)
+                return 1
+            missing = [n for n in names if n not in state["profiles"]]
+            if missing:
+                _err(f"Profile '{missing[0]}' does not exist.")
+                return 1
+        if sub == "off":
+            results = [rc_turn_off(name, run=run) for name in names]
+            return 1 if None in results else 0
+        folder = options.get("--dir", os.getcwd())
+        failed = [name for name in names
+                  if not rc_turn_on(name, folder, run=run, which=which, ask=ask,
+                                    trust=options.get("--trust", False))]
+        return 1 if failed else 0
+    _err(RC_USAGE)
+    return 2
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
     if not args:
@@ -1349,6 +1696,12 @@ def main(argv=None):
         return run_tmp(args[1] if len(args) == 2 else None)
     if args[0] == "_tmp-exit" and len(args) == 3:
         return tmp_exit(args[1], args[2])
+    if args[0] == "rc":
+        return run_rc(args[1:])
+    if args[0] == "_rc-run" and len(args) == 2:
+        return rc_run(args[1])
+    if args[0] == "_rc-exit" and len(args) == 2:
+        return rc_exit(args[1])
     if args[0] == "proxy":
         return run_proxy(args[1:])
     if args[0] == "_proxy-server" and len(args) == 4:

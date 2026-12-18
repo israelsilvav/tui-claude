@@ -456,7 +456,7 @@ def test_remove_dialogue_points_at_rename(tui):
     typing the new name into the y/N prompt."""
     tui.add_profile("work")
     tui.refresh_profiles()
-    term = FakeTerminal("v360")          # a name, not a confirmation
+    term = FakeTerminal("employer")      # a name, not a confirmation
 
     assert tui.remove_flow("work", term.ask, term.say) is False
 

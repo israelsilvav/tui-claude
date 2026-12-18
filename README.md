@@ -55,6 +55,7 @@ Works on Windows 10/11 with no administrator rights and no Developer Mode. Windo
 | Shared files (`settings.json`, `history.jsonl`, `CLAUDE.md`) | symlink | symlink in Developer Mode, otherwise hardlink |
 | `~/.claude.json` | symlink | real file, copied out of and into the profile on every switch |
 | `tui-claude tmp` | supported | not yet |
+| `tui-claude rc` (Remote Control service) | supported (systemd) | not yet |
 
 > [!IMPORTANT]
 > Close **every** Claude Code session (terminal, IDE extension, desktop app) before the first run. Windows cannot move `~/.claude` while a file in it is open; `tui-claude` then stops with an error and leaves `~/.claude` untouched instead of moving half of it.
@@ -74,6 +75,7 @@ tui-claude
 | `R` | Delete a profile (asks first) |
 | `L` | Run the login command for the selected profile |
 | `S` | Share or isolate the selected profile's data |
+| `O` | Keep the selected profile's Remote Control connected, or stop (Linux) |
 | `C` | Change the login command |
 | `Q` / `Ctrl-C` | Quit |
 
@@ -130,6 +132,51 @@ PS1='${TUI_CLAUDE_PROFILE:+(claude:$TUI_CLAUDE_PROFILE) }'"$PS1"
 > Linux and macOS only for now. On macOS, Claude Code keeps the login of a
 > pinned profile in a separate Keychain entry: log in once with `L` inside
 > `tui-claude tmp`.
+
+### Always connected (Remote Control)
+
+`claude remote-control` lets you drive sessions on this computer from
+claude.ai/code or the Claude app, but only while that command runs. Press `O`
+on a profile, or use the command line, to keep it running in the background:
+
+```
+$ cd ~/projects && tui-claude rc on work     # sessions start in this folder
+Remote Control for 'work' is on (folder: ~/projects).
+$ tui-claude rc on personal --dir ~/code
+Remote Control for 'personal' is on (folder: ~/code).
+$ tui-claude rc status
+▲ personal             running  ~/code
+▲ work                 running  ~/projects
+$ tui-claude rc off work
+Remote Control for 'work' is off.
+```
+
+Each profile becomes a systemd user service that starts when you log in and
+is restarted when it stops: after 30 seconds at first, then less and less
+often, down to once an hour, without ever giving up. To start it at boot,
+before you log in, run `loginctl enable-linger` once.
+
+The Status column shows `▲` while it runs, `↻` while it waits to retry and
+`✕` after three failed starts in a row, usually an expired login (press `L`).
+`tui-claude rc status` shows why, `tui-claude rc logs work` shows the rest, and
+a desktop notification says so once, if you are logged in to one.
+
+Several profiles can be turned on at once: `tui-claude rc on work personal`.
+Sessions opened remotely start in the folder you chose (default: the current
+one), which Claude Code must trust: a service cannot answer that question, so
+`rc on` asks it instead, once per folder, and records your answer (`--trust`
+answers yes without a terminal). A folder trusted in one profile of the shared
+pool counts for the others. It cannot be your home folder: Claude Code never
+saves trust for it, so Remote Control would stop as soon as it starts.
+
+`rc on` also checks that the profile is logged in to claude.ai in a way Remote
+Control accepts, and offers to log in when it is not. While a profile is kept
+connected it cannot be renamed, removed or re-shared; press `O` to turn it off
+first.
+
+> [!NOTE]
+> Linux with systemd only for now. Without lingering, the service stops when
+> you log out of your last session.
 
 ### Tailscale Proxy (`tui-claude proxy`)
 
@@ -242,7 +289,8 @@ An atomic write — write to `.tmp`, rename over the target — replaces a symli
         claude.shared.json        claude.json minus anything account-bound
         .lock
 
-    _pins/                        one file per terminal pinned with `tmp`
+    _pins/                        one file per pinned terminal, proxy or Remote Control
+    _rc/                          failed starts in a row, per profile kept connected
 
     work/                         a shared profile
         projects        -> ../_shared/projects
@@ -278,7 +326,14 @@ Nothing is lost. Its pin is cleared the next time `tui-claude` opens, and any
 settings it changed reach the other profiles the next time the profile is used.
 
 **A profile cannot be renamed, removed or shared.**
-It is pinned in another terminal (`◆` in the Status column). Type `exit` there first.
+It is in use: pinned in another terminal (`◆` in the Status column; type `exit`
+there first), serving the proxy (`tui-claude proxy stop`), or kept connected by
+Remote Control (`▲` `↻` `✕`; press `O`). The message says which.
+
+**Remote Control shows `✕`.**
+It failed to start three times in a row. `tui-claude rc status` shows the last
+error. An expired login is the usual cause: press `L` on the profile. It keeps
+retrying, at most once an hour, so it comes back on its own once fixed.
 
 ## Development
 
@@ -300,10 +355,13 @@ That environment variable relocates all three paths (`~/.claude`, `~/.claude.jso
 | `src/tui_claude/main.py` | TUI: state, key bindings, rendering, profile operations |
 | `src/tui_claude/sharing.py` | Shared pool: merge, fork, repair, `claude.json` split/rebuild |
 | `src/tui_claude/tmp_mode.py` | tmp mode: the `.claude.json` link, pinned terminals, the shell's exec |
+| `src/tui_claude/rc_mode.py` | Remote Control services: unit files, systemctl, failures in a row |
 | `src/tui_claude/proxy.py` | Tailscale proxy server/client, daemon management, automatic profile lifecycle |
 | `tests/test_sharing.py` | Pool semantics, identity isolation, repair, locking |
 | `tests/test_tui_integration.py` | TUI flows and rendering against a sandbox |
 | `tests/test_tmp_mode.py` | tmp mode, including an end-to-end run of the real exec |
+| `tests/test_rc_mode.py` | Unit files, escaping, systemctl calls, failure counting |
+| `tests/test_rc_cli.py` | `tui-claude rc`, the service's commands, `[O]` and the table |
 | `tests/test_proxy.py` | Proxy server/client streaming, token extraction, automatic profile lifecycle |
 
 `sharing.py` has no dependency on `prompt_toolkit`, and the interactive dialogues take their input and output functions as arguments — so every behaviour is reachable from tests without a terminal.

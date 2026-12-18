@@ -424,7 +424,7 @@ def attach_client_profile(profiles_dir, profile, port, upstream, host=DEFAULT_CL
     data["env"] = env_dict
     sharing.save_json(settings_path, data)
 
-    tmp_mode.register_pin(profiles_dir, profile, pid=pid)
+    tmp_mode.register_pin(profiles_dir, profile, pid=pid, kind="proxy")
     write_state(profiles_dir, "client", {
         "pid": pid,
         "start_time": tmp_mode._start_time(pid) or "",
@@ -503,7 +503,7 @@ def register_server_state(profiles_dir, profile, host, port, pid=None, log_file=
     """Record a running proxy server and pin its profile."""
     clean_dead_proxies(profiles_dir)
     pid = os.getpid() if pid is None else pid
-    tmp_mode.register_pin(profiles_dir, profile, pid=pid)
+    tmp_mode.register_pin(profiles_dir, profile, pid=pid, kind="proxy")
     write_state(profiles_dir, "server", {
         "pid": pid,
         "start_time": tmp_mode._start_time(pid) or "",

@@ -438,3 +438,32 @@ def test_ctrl_c_in_the_pinned_shell_keeps_the_exit_hook(sandbox, tmp_path):
 
     assert b"Back to the global profile 'personal'." in rest
     assert tmp_mode.live_pins(sandbox.PROFILES_DIR) == {}
+
+
+# --- what pinned a profile -----------------------------------------------------
+
+def test_pin_records_its_kind(tmp_path):
+    profiles = str(tmp_path)
+    tmp_mode.register_pin(profiles, "work", os.getpid(), kind="rc")
+
+    assert tmp_mode.live_pin_kinds(profiles) == {"work": {"rc": 1}}
+
+
+def test_old_two_line_pin_counts_as_tmp(tmp_path):
+    profiles = str(tmp_path)
+    tmp_mode.register_pin(profiles, "work", os.getpid())
+    path = os.path.join(tmp_mode.pins_dir(profiles), str(os.getpid()))
+    with open(path, encoding="utf-8") as handle:
+        profile, start = handle.read().splitlines()[:2]
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(f"{profile}\n{start}\n")   # written by an older tui-claude
+
+    assert tmp_mode.live_pin_kinds(profiles) == {"work": {"tmp": 1}}
+
+
+def test_live_pins_still_sums_every_kind(tmp_path):
+    profiles = str(tmp_path)
+    tmp_mode.register_pin(profiles, "work", os.getpid(), kind="rc")
+    tmp_mode.register_pin(profiles, "work", os.getppid(), kind="proxy")
+
+    assert tmp_mode.live_pins(profiles) == {"work": 2}
